@@ -24,6 +24,16 @@
 //
 // Time is a virtual clock in seconds that starts at 0. Every laser shot is evaluated at its own
 // firing time, so a fast ball can pass between two visits of the beam.
+//
+// Use
+//   const sim = new Simulator({ seed: 1, plane: { offset: 0.10 } });      // see DEFAULTS
+//   const truth = sim.throwBall({ u: 0.4, v: 0.3, speed: 8, at: 1.0 });   // or throwRandom()
+//   sim.run(2.0, (scan) => { ... });        // scans as pavo.Assembler builds them, plus scan.rev
+//   truth.seen, truth.sightings             // which revolutions returned points from the ball
+// or packet by packet, for a UDP sender or a recording:
+//   while (sim.nextPacketTime() <= until) { const p = sim.nextPacket(); send(p.buf); }
+// Other objects: hold() / release() a hand or probe, restBall(), walker(), option crowd.
+// The same seed and the same calls give the same run, byte for byte.
 
 const pavo = require('./pavo.js');
 
@@ -46,7 +56,7 @@ const MODELS = {
 const BEAMS = {
   ideal: { long: 0, short: 0, subRays: 1, mixWindow: 0, echo: 'first', edgeLoss: 0 },
   normal: { long: 0.015, short: 0.0025, subRays: 9, mixWindow: 0.3, echo: 'first', edgeLoss: 0.15 },
-  pessimistic: { long: 0.015, short: 0.0025, subRays: 9, mixWindow: 0.3, echo: 'strongest', edgeLoss: 0.5 },
+  pessimistic: { long: 0.015, short: 0.0025, subRays: 9, mixWindow: 0.3, echo: 'strongest', edgeLoss: 0.7 },
 };
 
 const DEFAULTS = {
@@ -75,11 +85,12 @@ const DEFAULTS = {
     revHz: 30.985,           // measured: 32.27 ms per revolution on the sensor clock
     pointsPerRev: 750,       // 750 = "30 Hz, merge 2" (0.48 deg); 1500 = merge 1 (0.24 deg)
     gridPhase: 72,           // first azimuth of a revolution, 0.01 deg; 'random' picks one
-    gridDrift: 0,            // the grid moves by this many 0.01 deg per revolution
+    gridDrift: 0,            // the grid moves by this many 0.01 deg per revolution (whole number)
     periodJitter: 0.002,     // spread of the revolution time (measured 0.06 ms of 32.27 ms)
     clockRate: 1,            // sensor clock seconds per true second
     clockStart: 1000000000,  // sensor clock at time 0, microseconds; it wraps at one hour
     tickJitter: 4,           // spread of the packet timestamp, microseconds
+    startTurn: 0,            // where the rotor is at time 0, as a fraction of a revolution
   },
   beam: 'normal',
   noise: {
@@ -533,6 +544,7 @@ class Simulator {
     this._rndNoise = makeRandom(o.seed * 7919 + 1);
     this._rndWorld = makeRandom(o.seed * 104729 + 2);
     this._rndTime = makeRandom(o.seed * 1299709 + 3);
+    this._rndCrowd = makeRandom(o.seed * 15485863 + 4);
 
     this.W = o.wall.width;
     this.H = o.wall.height;
@@ -576,12 +588,16 @@ class Simulator {
     this._period = 1 / sc.revHz;
     this._phase0 = sc.gridPhase === 'random' ? Math.floor(this._rndTime() * 2 * this.step) : sc.gridPhase;
     this._clockStart = sc.clockStart === 'random' ? Math.floor(this._rndTime() * pavo.CLOCK_WRAP) : sc.clockStart;
-    this._point = 0;              // index of the next laser point since time 0
+    if (!Number.isInteger(this._phase0) || !Number.isInteger(sc.gridDrift)) throw new Error('gridPhase and gridDrift are whole hundredths of a degree');
+    // The rotor angle of the next laser point, 0.01 deg, counted on without wrapping. A
+    // revolution runs from one pass of azimuth 0 to the next, always inside the blind sector.
+    this._theta = this._phase0 + 2 * this.step * Math.round((sc.startTurn % 1) * this.N / 2);
+    this._count = 0;              // laser points fired so far
+    this._slip = 0;               // grid drift waiting for the next firing
     this.rev = -1;                // revolution being measured
     this._revStart = 0;
     this._revPeriod = this._period;
-    this._nextRevStart = 0;
-    this._phase = this._phase0;
+    this._nextRevStart = -(this._theta / 36000) * this._period;    // the first point fires at time 0
     this.time = 0;                // firing time of the last point generated
     this.packets = 0;
 
@@ -590,7 +606,7 @@ class Simulator {
     this._cands = [];
     this.truth = [];
     this._nextId = 1;
-    this._crowdNext = o.crowd > 0 ? this._rndWorld.between(0, 60 / o.crowd) : Infinity;
+    this._crowdNext = o.crowd > 0 ? this._rndCrowd.between(0, 60 / o.crowd) : Infinity;
 
     this._assembler = new pavo.Assembler();
     this._pkt = { firingAz: new Uint16Array(pavo.FIRINGS), az: new Uint16Array(pavo.POINTS),
@@ -631,7 +647,7 @@ class Simulator {
   // Exact for revolutions already started; later ones assume the nominal period.
   nextVisit(az, after) {
     if (this.rev < 0) this._startRev();
-    const frac = (((az - this._phase) % 36000) + 36000) % 36000 / 36000;
+    const frac = (((az % 36000) + 36000) % 36000) / 36000;
     let t = this._revStart + frac * this._revPeriod;
     if (t < after) t = this._nextRevStart + frac * this._period;
     while (t < after) t += this._period;
@@ -688,7 +704,7 @@ class Simulator {
       restitution: c.restitution, contactTime: c.contact, reflect: c.reflect,
       planeOffset: this.planeOffsetAt(at.x, at.y),
       inPlane: [],          // [from, to] times when the ball cuts the (thin) plane
-      dwell: 0,             // their total, seconds
+      dwell: 0,             // how long of that around the wall contact, seconds
       beamVisits: 0,        // laser points whose footprint touched the ball
       sightings: [],        // one entry per revolution that returned points from the ball
       seen: false,
@@ -750,7 +766,8 @@ class Simulator {
       // Fine steps around the wall contact, where everything happens within milliseconds.
       t += t > c.tc - 0.12 && t < c.tc + 0.3 ? 0.0002 : 0.002;
     }
-    for (const iv of truth.inPlane) if (iv[1] < Infinity) truth.dwell += iv[1] - iv[0] + 0.0002;
+    // Dwell: time in the plane around the wall contact (in, squash, out), to 0.2 ms.
+    for (const iv of truth.inPlane) if (iv[0] < c.tc + 0.3 && iv[1] < Infinity) truth.dwell += iv[1] - iv[0];
     truth.dwell = Math.round(truth.dwell * 1e5) / 1e5;
     // Outside this window the ball cannot touch the beam, so it costs nothing.
     ball.t0 = near0;
@@ -789,7 +806,7 @@ class Simulator {
     };
     const rig = new Rig(this, 'hold', probeShapes(kind, D, spec), actual, {
       t0, t1: truth.tEnd === null ? Infinity : truth.tEnd,
-      arrive: 0.25, leave: 0.2, away: 0.45, reach: 0.75,
+      arrive: 0.25, leave: 0.2, away: 0.45, reach: 0.45,
       tremor: o.tremor === undefined ? 0.003 : o.tremor,
     }, truth);
     this.truth.push(truth);
@@ -841,12 +858,10 @@ class Simulator {
     const seconds = o.seconds === undefined ? 10 : o.seconds;
     const truth = { id: this._id(), kind: 'walker', x: o.x, z: o.z, vx: o.vx || 0, vz: o.vz || 0, width: 2 * R, height,
       tStart: t0, tEnd: t0 + seconds, scans: 0, points: 0 };
-    // Body as an upright capsule; local origin at the feet.
-    const body = [{ type: 'capsule', ax: 0, ay: -R, az: 0, ux: 0, uy: -1, uz: 0, L: height - 2 * R, R, reflect: o.reflect === undefined ? 0.3 : o.reflect }];
-    const rig = new Rig(this, 'walker', body, { x: o.x, y: this.floorY, z: o.z },
-      { t0, t1: t0 + seconds, vx: o.vx || 0, vz: o.vz || 0, reach: height }, truth);
-    rig.ay = this.floorY - height / 2;     // bounding sphere around the middle of the body
-    rig.shapes[0].ay += height / 2;
+    // The body is an upright capsule. Local origin at half height, so the bounding sphere fits.
+    const body = [{ type: 'capsule', ax: 0, ay: height / 2 - R, az: 0, ux: 0, uy: -1, uz: 0, L: height - 2 * R, R, reflect: o.reflect === undefined ? 0.3 : o.reflect }];
+    const rig = new Rig(this, 'walker', body, { x: o.x, y: this.floorY - height / 2, z: o.z },
+      { t0, t1: t0 + seconds, vx: o.vx || 0, vz: o.vz || 0, reach: height / 2 + 0.05 }, truth);
     this.truth.push(truth);
     this._add(rig);
     return truth;
@@ -972,8 +987,9 @@ class Simulator {
 
   // Turn what the sub-rays hit into the one range the sensor reports.
   // Surfaces within mixWindow of each other along the beam merge into one group whose range is
-  // the light-weighted mean (a "mixed pixel"). A group is reported when it returns enough
-  // light for its range and enough of the beam lies on it.
+  // the light-weighted mean (a "mixed pixel"). A group can be reported when enough of the beam
+  // lies on it and it returns at least half the light the datasheet asks for at that range:
+  // at the rated range a target is seen reliably, somewhat beyond it only now and then.
   _resolve(r, q, w) {
     const K = this.K, order = this._order, m = this._mix, beam = this.beam;
     for (let i = 0; i < K; i++) order[i] = i;
@@ -999,8 +1015,10 @@ class Simulator {
       }
       m.groups++;
       const range = energy > 0 ? moment / energy : first;
+      // Something right in front of the window is too close to be measured, and hides the rest.
+      if (range < minRange && share >= 0.5) break;
       const need = Math.pow(range / this._rangeA, invP);
-      if (energy >= need && share >= beam.edgeLoss && range >= minRange && (m.range === 0 || energy > m.energy)) {
+      if (energy >= 0.5 * need && share >= beam.edgeLoss && range >= minRange && (m.range === 0 || energy > m.energy)) {
         let spread = 0;
         for (let n = i; n < j; n++) { const k = order[n]; spread += w[k] * q[k] * (r[k] - range) * (r[k] - range); }
         m.range = range; m.energy = energy; m.need = need; m.share = share;
@@ -1095,12 +1113,13 @@ class Simulator {
     }
 
     if (range > 0) {
-      const margin = energy / need;                     // 1 = only just detectable
-      const weak = Math.log2(margin);
-      if (noise.dropout > 0 && rnd() < noise.dropout + (weak < 1 ? 0.5 * (1 - weak) : 0)) range = 0;
+      const margin = energy / need;                     // 1 = at the datasheet's range limit
+      if (noise.dropout > 0 && rnd() < noise.dropout + (margin < 1 ? 2 * (1 - margin) : 0)) range = 0;
       else {
-        if (noise.range > 0) range += ((noise.range + noise.rangePerMetre * range) * (1 + 1.5 / margin) + 0.25 * spread) * rnd.gauss();
-        let intensity = Math.round(4 + 2.5 * weak + noise.intensity * rnd.gauss());
+        // Weak returns and surfaces seen at a slant (a spread of ranges inside the beam) are noisier.
+        if (noise.range > 0) range += ((noise.range + noise.rangePerMetre * range) * (1 + 0.5 / margin) + 0.25 * spread) * rnd.gauss();
+        // The recording shows intensities of 4 to 29 with no clear law; this fills that span.
+        let intensity = Math.round(4 + 2.5 * Math.min(10, Math.log2(margin)) + noise.intensity * rnd.gauss());
         if (intensity < 3) intensity = 3; else if (intensity > 255) intensity = 255;
         this._outI = intensity;
       }
@@ -1151,11 +1170,10 @@ class Simulator {
     this._revStart = this._nextRevStart;
     this._revPeriod = this._period * (1 + sc.periodJitter * this._rndTime.gauss());
     this._nextRevStart = this._revStart + this._revPeriod;
-    this._phase = (this._phase0 + Math.floor(this.rev * sc.gridDrift)) % (2 * this.step);
     this._spikeChance = this.noise.spikes * this._revPeriod / (this.N * 0.75);
 
     const t0 = this._revStart, t1 = this._nextRevStart;
-    if (t0 >= this._crowdNext) this._spawnWalker(t0);
+    while (t1 >= this._crowdNext) this._spawnWalker();
     // Drop objects that are over; find where the others are during this revolution.
     let kept = 0;
     for (let i = 0; i < this.objects.length; i++) {
@@ -1192,23 +1210,27 @@ class Simulator {
     if (!this._live.includes(obj)) this._live.push(obj);
   }
 
-  _spawnWalker(t) {
-    const rnd = this._rndWorld;
+  // The next passer-by. Their times and paths come from a random stream of their own, so the
+  // crowd is the same whatever else happens in the run.
+  _spawnWalker() {
+    const rnd = this._rndCrowd;
+    const t = this._crowdNext;
     this._crowdNext = t - Math.log(1 - rnd()) * 60 / this.options.crowd;
     const left = rnd() < 0.5;
     const x = left ? rnd.between(-3, -0.9) : rnd.between(this.W + 0.6, this.W + 3);
     const towards = rnd() < 0.5;                        // walking towards the wall line or away
     const speed = rnd.between(0.8, 1.6);
-    this.walker({ at: t, x, z: towards ? 2 : -2, vx: rnd.between(-0.2, 0.2), vz: towards ? -speed : speed, seconds: 4 / speed });
+    this.walker({ at: t, x, z: towards ? 2 : -2, vx: rnd.between(-0.2, 0.2), vz: towards ? -speed : speed,
+      seconds: 4 / speed, reflect: rnd.between(0.15, 0.7) });   // dark coat to light shirt
   }
 
   // Firing time of the last point of the next packet: when that packet leaves the sensor.
   nextPacketTime() {
-    const last = this._point + pavo.POINTS - 1;
-    const rev = Math.floor(last / this.N);
-    if (rev === this.rev) return this._revStart + (last % this.N) * this._revPeriod / this.N;
-    if (rev === this.rev + 1 || this.rev < 0) return this._nextRevStart + (last - rev * this.N) * this._period / this.N;
-    return this._revStart + (last % this.N) * this._revPeriod / this.N;
+    const last = this._theta + (pavo.POINTS - 1) * this.step;
+    const turn = (last % 36000) / 36000;
+    if (Math.floor(last / 36000) === this.rev) return this._revStart + turn * this._revPeriod;
+    // It ends in the next revolution, whose exact duration is not drawn yet.
+    return this._nextRevStart + turn * this._period;
   }
 
   // The next 126-byte packet.
@@ -1217,13 +1239,18 @@ class Simulator {
   // points before the 2 mm rounding of the packet; these four arrays are reused by the next
   // call, the buffer is not (pass one to reuse it).
   nextPacket(out) {
-    const pkt = this._pkt, times = this._times, N = this.N;
+    const pkt = this._pkt, times = this._times, drift = this.options.scanner.gridDrift;
     for (let k = 0; k < pavo.POINTS; k++) {
-      const index = this._point++;
-      const inRev = index % N;
-      if (inRev === 0) this._startRev();
-      const az = (this._phase + inRev * this.step) % 36000;
-      const t = this._revStart + inRev * this._revPeriod / N;
+      // A drifting grid slips once per revolution, in the blind sector and between two
+      // firings (a firing's second point has no azimuth of its own on the wire).
+      if (this._slip !== 0 && (this._count & 1) === 0) { this._theta += this._slip; this._slip = 0; }
+      const theta = this._theta;
+      this._theta += this.step;
+      this._count++;
+      if (Math.floor(theta / 36000) > this.rev) { if (this.rev >= 0) this._slip = drift; this._startRev(); }
+      const az = theta % 36000;
+      // The rotor turns evenly within a revolution, so the angle gives the firing time.
+      const t = this._revStart + (az / 36000) * this._revPeriod;
       times[k] = t;
       pkt.az[k] = az;
       if ((k & 1) === 0) pkt.firingAz[k >> 1] = az;

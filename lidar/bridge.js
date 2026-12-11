@@ -1,0 +1,1265 @@
+'use strict';
+// The LiDAR bridge: sensor packets in, game hits out, plus everything a technician needs
+// to commission the wall (background capture, calibration, verify, throw test, quiet check).
+//
+//   const bridge = new Bridge({ dataDir, source: { type: 'udp', port: 2368, address } });
+//   bridge.on('msg', (topic, data) => ...);     // see the topic list below
+//   bridge.start();
+//   bridge.command({ cmd: 'calibrate', preset: 'reach' });
+//
+// Topics sent through 'msg':
+//   cmd         { c: 'hit', x, y }   a hit for the game (run mode only), x and y in 0..1
+//   lidar       status, four times a second
+//   lidar.cal   calibration session state, on every change and 10 times a second while live
+//   lidar.hit   every detection with its details (all modes that detect)
+//   lidar.live  what is in the plane right now, for the wall marker in verify mode (20 Hz)
+//   lidar.scan  decimated raw scan with foreground flags, for a plan view (8 Hz)
+//   nav         { to: 'calibrate' | 'game' }   which page the wall browser should show
+//
+// A sensor is known by the address its packets come from; background, calibration and
+// statistics are kept per sensor, so a second unit can be added for redundancy. One sensor
+// is the tested path. Nothing in here has run against the real wall yet.
+
+const fs = require('fs');
+const path = require('path');
+const dgram = require('dgram');
+const EventEmitter = require('events');
+const pavo = require('./pavo.js');
+const calib = require('./calib.js');
+const detect = require('./detect.js');
+
+const DEG = Math.PI / 180;
+const MAX_SENSORS = 4;
+const STATUS_PERIOD = 0.25;
+const CAL_PERIOD = 0.1;
+const LIVE_PERIOD = 0.05;
+const PLAN_PERIOD = 0.125;
+const IDLE_TIMEOUT = 20 * 60;       // a forgotten technician session returns to the game
+
+// Every setting: [default, min, max] for numbers, a list for choices, true/false for switches.
+// "nullable" numbers accept null, meaning "derive it" (see detect.resolve).
+const SETTINGS = {
+  ballDiameter: [0.15, 0.04, 0.5],
+  planeOffset: [0.10, 0.01, 0.4],
+  margin: [0.04, 0.01, 0.3],
+  edgeMargin: [0.20, 0.02, 1],
+  minPoints: [2, 1, 8, 'int'],
+  singlePoint: ['confirm', 'off', 'fire'],
+  singlePointRange: [4, 0, 30],
+  minIntensity: [0, 0, 255, 'int'],
+  edgeLeft: [0.03, -0.5, 0.5],
+  edgeRight: [0.03, -0.5, 0.5],
+  edgeTop: [0.03, -0.5, 0.5],
+  bottomStrip: [null, 0, 2, 'nullable'],
+  mergeWindow: [0.25, 0.05, 2],
+  mergeGate: [null, 0.05, 2, 'nullable'],
+  obstructionAfter: [0.25, 0.1, 5],
+  clearTime: [0.5, 0.1, 10],
+  maskMargin: [0.30, 0, 2],
+  absorbAfter: [20, 0, 3600],
+  maxHitsPerSecond: [8, 1, 100, 'int'],
+  bounceGuard: [0, 0, 10],
+  wallWidth: [10, 1, 50],           // real width of the picture, metres
+  wallBottom: [0, 0, 3],            // bottom edge of the wall above the floor, metres
+  reachHeight: [1.8, 0.8, 4],       // how high above the floor the technician can press the probe
+  probe: ['ball', 'hand'],          // what is held on the calibration targets
+  probeDiameter: [null, 0.03, 0.5, 'nullable'],   // null = the ball diameter
+  dwellTime: [1.0, 0.3, 5],
+  backgroundSeconds: [3, 1, 30],
+  backgroundDelay: [3, 0, 30],
+  fastPath: true,                   // detect per packet instead of per revolution (lower latency)
+};
+
+const NO_DATA_HINTS = [
+  'Windows Firewall: allow node.exe on the sensor\'s network.',
+  'Another program is using UDP port 2368 (PavoView, the Python tools): close it.',
+  'This PC\'s network card must have the address the sensor sends to (factory setting 10.10.10.100).',
+  'Vendor software may have left the sensor in passive mode: switch the sensor off and on.',
+  'Wireshark shows 126-byte packets going to another port: set the destination port back to 2368 in PavoView.',
+];
+
+function defaults() {
+  const out = {};
+  for (const key of Object.keys(SETTINGS)) {
+    const spec = SETTINGS[key];
+    out[key] = Array.isArray(spec) ? spec[0] : spec;
+  }
+  return out;
+}
+
+// One value checked against its spec. Returns { ok, value }.
+function checkSetting(key, value) {
+  const spec = SETTINGS[key];
+  if (spec === undefined) return { ok: false };
+  if (typeof spec === 'boolean') return typeof value === 'boolean' ? { ok: true, value } : { ok: false };
+  if (typeof spec[0] === 'string') return spec.includes(value) ? { ok: true, value } : { ok: false };
+  if (value === null) return spec[3] === 'nullable' ? { ok: true, value: null } : { ok: false };
+  if (typeof value !== 'number' || !isFinite(value)) return { ok: false };
+  let v = Math.min(spec[2], Math.max(spec[1], value));
+  if (spec[3] === 'int') v = Math.round(v);
+  return { ok: true, value: v };
+}
+
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
+}
+
+// Write through a temporary file so a crash never leaves half a calibration behind.
+function writeJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 1));
+  fs.renameSync(tmp, file);
+}
+
+const r3 = (v) => Math.round(v * 1000) / 1000;
+const r1 = (v) => Math.round(v * 10) / 10;
+
+function median(list) {
+  const s = list.slice().sort((a, b) => a - b);
+  return s[s.length >> 1];
+}
+
+// Follows blobs from scan to scan during calibration and tells how long each has held still.
+class Dwell {
+  constructor() { this.tracks = []; }
+  reset() { this.tracks = []; }
+  update(clusters, t, stepRad) {
+    for (const tr of this.tracks) { tr.hit = false; tr.scans++; tr.missed++; }
+    for (const c of clusters) {
+      let best = null, bd = 0.10;
+      for (const tr of this.tracks) {
+        const d = Math.hypot(c.x - tr.mx, c.y - tr.my);
+        if (!tr.hit && d < bd) { best = tr; bd = d; }
+      }
+      if (!best) {
+        this.tracks.push({ xs: [c.x], ys: [c.y], mx: c.x, my: c.y, first: t, since: t, last: t, scans: 1,
+          hit: true, missed: 0, restarts: 0, range: c.range, width: c.width, spread: 0 });
+        continue;
+      }
+      // The same beams hit a held probe every scan, so the estimate jumps by part of a beam
+      // step when the hand trembles; far away that is more than 3 cm.
+      const tol = Math.max(0.03, 0.8 * stepRad * c.range);
+      if (bd > tol) {
+        best.xs = [c.x]; best.ys = [c.y]; best.since = t; best.scans = 1; best.restarts++; best.spread = 0;
+      } else {
+        best.xs.push(c.x); best.ys.push(c.y);
+        if (best.xs.length > 90) { best.xs.shift(); best.ys.shift(); }
+        if (bd > best.spread) best.spread = bd;
+      }
+      best.mx = median(best.xs); best.my = median(best.ys);
+      best.last = t; best.hit = true; best.missed = 0; best.range = c.range; best.width = c.width;
+    }
+    // Gone for three scans means gone: if the probe comes back, the hold starts again.
+    this.tracks = this.tracks.filter((tr) => tr.missed < 3);
+  }
+}
+
+class Bridge extends EventEmitter {
+  // options:
+  //   dataDir   where calibration.json, settings.json, background.json and recordings/ live
+  //   source    { type: 'udp', port, address } | { type: 'replay', file, loop, clock, id } | { type: 'none' }
+  //             replay clock 'real' plays at recorded speed; 'recorded' runs as fast as the
+  //             machine allows on the recording's own clock (tests, offline analysis)
+  constructor(options) {
+    super();
+    const o = options || {};
+    this.dataDir = o.dataDir || path.join(__dirname, '..', 'lidar-data');
+    this.source = Object.assign({ type: 'none' }, o.source);
+    if (this.source.type === 'udp' && !this.source.port) this.source.port = pavo.PORT;
+    this.sourceState = { state: this.source.type === 'none' ? 'off' : 'starting', error: null };
+    this.files = {
+      settings: path.join(this.dataDir, 'settings.json'),
+      calibration: path.join(this.dataDir, 'calibration.json'),
+      background: path.join(this.dataDir, 'background.json'),
+      recordings: path.join(this.dataDir, 'recordings'),
+    };
+
+    this.settings = defaults();
+    const saved = readJson(this.files.settings);
+    if (saved && typeof saved === 'object') {
+      for (const key of Object.keys(saved)) {
+        const c = checkSetting(key, saved[key]);
+        if (c.ok) this.settings[key] = c.value;
+      }
+    }
+    const cal = readJson(this.files.calibration);
+    this.calibration = cal && cal.sensors && typeof cal.sensors === 'object' ? cal : { version: 1, sensors: {} };
+    const bgs = readJson(this.files.background);
+    this.backgrounds = bgs && bgs.sensors && typeof bgs.sensors === 'object' ? bgs : { version: 1, sensors: {} };
+
+    this.sensors = new Map();
+    this.merger = new detect.HitMerger(this.settings);
+    this.mode = this._restMode();
+    this.wallPage = 'game';
+    this.clock = 0;
+    this.virtual = false;
+    this.stray = 0;                 // datagrams that were not PAVO packets
+    this.faults = 0;                // exceptions caught while handling sensor data
+    this.lastError = null;
+
+    this.capture = null;            // background capture in progress
+    this.lastBackground = null;
+    this.session = null;            // calibration session
+    this.calSeq = 0;
+    this.lastCal = null;
+    this.test = { on: false, hits: 0, thrown: null, pct: null };
+    this.quiet = { running: false, seconds: 0, remaining: 0, hits: 0, result: null };
+    this.recording = { on: false, files: [], remaining: 0, packets: 0 };
+    this.hits = { total: 0, last: null };
+    this.latency = [];
+    this.viewports = { game: null, calibrate: null };
+    this.lastActivity = 0;
+
+    this._holder = pavo.createPacket();
+    this._statusAt = -1;
+    this._calAt = -1;
+    this._calDirty = false;
+    this._liveAt = -1;
+    this._rateAt = -1;
+    this._timer = null;
+    this._sock = null;
+    this._retry = null;
+    this._replay = null;
+    this._stopped = true;
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Lifecycle and sources
+
+  start() {
+    this._stopped = false;
+    this._timer = setInterval(() => { try { this.tick(); } catch (e) { this._fault(e); } }, 50);
+    if (this._timer.unref) this._timer.unref();
+    if (this.source.type === 'udp') this._openUdp();
+    else if (this.source.type === 'replay') this._openReplay();
+    return this;
+  }
+
+  stop() {
+    this._stopped = true;
+    clearInterval(this._timer);
+    clearTimeout(this._retry);
+    if (this._sock) { try { this._sock.close(); } catch (e) { /* already closed */ } this._sock = null; }
+    if (this._replay) {
+      clearTimeout(this._replay.timer);
+      clearImmediate(this._replay.timer);
+      if (this._replay.gen) this._replay.gen.return();     // closes the file
+      this._replay = null;
+    }
+    this._stopRecording();
+  }
+
+  _now() { return this.virtual ? this.clock : pavo.monotonic(); }
+
+  // A fault in the sensor code must never take the game server down with it: note it,
+  // show it in the status, carry on with the next packet.
+  _fault(e) {
+    this.faults++;
+    this.lastError = 'Internal error in the sensor bridge: ' + (e && e.message ? e.message : e);
+    for (const s of this.sensors.values()) { s.revOpen = false; s.det.abortRevolution(); }
+  }
+
+  _openUdp() {
+    if (this._stopped) return;
+    const src = this.source;
+    let sock;
+    try {
+      sock = dgram.createSocket({ type: 'udp4', recvBufferSize: 1 << 20 });
+    } catch (e) {
+      sock = dgram.createSocket('udp4');
+    }
+    this._sock = sock;
+    sock.on('error', (err) => {
+      // Port taken (PavoView still open?) or the bind address is not on this PC yet: say so
+      // in the status and keep trying.
+      this.sourceState = { state: 'error', error: (err.code || 'ERROR') + ': ' + err.message };
+      try { sock.close(); } catch (e) { /* not open */ }
+      if (this._sock === sock) this._sock = null;
+      clearTimeout(this._retry);
+      this._retry = setTimeout(() => this._openUdp(), 3000);
+      if (this._retry.unref) this._retry.unref();
+    });
+    sock.on('listening', () => {
+      const a = sock.address();
+      this.source.port = a.port;
+      this.sourceState = { state: 'listening', error: null };
+      this.emit('listening', a);
+    });
+    // Keep this handler light: about a thousand packets arrive every second.
+    sock.on('message', (msg, rinfo) => {
+      try { this.feed(rinfo.address, msg, pavo.monotonic()); } catch (e) { this._fault(e); }
+    });
+    sock.bind(src.port, src.address || undefined);
+  }
+
+  _openReplay() {
+    const src = this.source;
+    if (!fs.existsSync(src.file)) {
+      this.sourceState = { state: 'error', error: 'file not found: ' + src.file };
+      return;
+    }
+    this.virtual = src.clock === 'recorded';
+    this._replay = { gen: null, next: null, last: 0, due: 0, base: this.virtual ? this.clock : 0, timer: null, loops: 0 };
+    this.sourceState = { state: 'replay', error: null };
+    this._replayOpen();
+    this._pump();
+  }
+
+  _replayOpen() {
+    const rp = this._replay;
+    try {
+      rp.gen = pavo.readRecording(this.source.file);
+      rp.next = rp.gen.next();
+    } catch (e) {
+      this.sourceState = { state: 'error', error: e.message };
+      rp.gen = null; rp.next = { done: true };
+    }
+    rp.last = rp.next.done ? 0 : rp.next.value.t;
+    rp.start = pavo.monotonic();
+    rp.due = 0;
+    rp.tickAt = 0;
+  }
+
+  _pump() {
+    const rp = this._replay;
+    if (!rp || this._stopped) return;
+    const id = this.source.id || 'replay';
+    const elapsed = pavo.monotonic() - rp.start;
+    try { this._pumpSome(rp, id, elapsed); } catch (e) { this._fault(e); if (!rp.next.done) rp.next = rp.gen.next(); }
+    if (rp.next.done) {
+      rp.loops++;
+      if (this.source.loop === false || !rp.gen) {
+        if (this.sourceState.state === 'replay') this.sourceState = { state: 'ended', error: null };
+        this.emit('replay-end');
+        return;
+      }
+      // Start over. The sensor clock jumps back, so the stream is treated as new.
+      const s = this.sensors.get(id);
+      if (s) { s.asm.reset(); s.revOpen = false; s.lastStreamAz = -1; s.det.abortRevolution(); }
+      rp.base += rp.due + 0.5;
+      this._replayOpen();
+    }
+    rp.timer = this.virtual ? setImmediate(() => this._pump()) : setTimeout(() => this._pump(), 4);
+  }
+
+  _pumpSome(rp, id, elapsed) {
+    let budget = 4000;
+    while (!rp.next.done && budget-- > 0) {
+      const rec = rp.next.value;
+      // Long pauses in a recording are shortened to a second, as the Python viewer does.
+      const due = rp.due + Math.min(Math.max(rec.t - rp.last, 0), 1);
+      if (!this.virtual && due > elapsed) break;
+      rp.due = due; rp.last = rec.t;
+      this.feed(id, rec.data, this.virtual ? rp.base + due : pavo.monotonic());
+      // On the recording's clock nothing else makes time pass: tick as the real timer would.
+      if (this.virtual && due - rp.tickAt >= 0.05) { rp.tickAt = due; this.tick(rp.base + due); }
+      rp.next = rp.gen.next();
+    }
+    if (this.virtual) this.tick(rp.base + rp.due);
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Sensors
+
+  _addSensor(id) {
+    const s = {
+      id,
+      asm: new pavo.Assembler(),
+      det: new detect.Detector({ id, settings: this.settings }),
+      bg: null,
+      cap: null,                    // background being captured
+      dwell: new Dwell(),
+      view: { progress: 0, hint: null, blob: null },
+      firstPacket: this.clock, lastPacket: this.clock,
+      packets: 0, scans: 0, incomplete: 0,
+      pps: 0, sps: 0, points: 0, beams: 0, step: 0,
+      _p: 0, _s: 0, _i: 0, completeShare: 1,
+      mismatch: false,
+      revOpen: false, lastStreamAz: -1,
+      rec: null,
+      live: [],
+      planAt: -1,
+    };
+    const bg = detect.Background.fromJSON(this.backgrounds.sensors[id]);
+    if (bg) { s.bg = bg; s.det.setBackground(bg); }
+    const cal = this.calibration.sensors[id];
+    if (cal && cal.fit && cal.fit.matrix) s.det.setTransform(cal.fit);
+    this.sensors.set(id, s);
+    if (this.capture && this.capture.phase === 'capture') { s.cap = new detect.Background(); s.cap.begin(); }
+    return s;
+  }
+
+  _calibrated(s) { return !!(this.calibration.sensors[s.id] && this.calibration.sensors[s.id].fit); }
+
+  _ready(s) { return this._calibrated(s) && s.bg && s.bg.ready && !s.mismatch && s.det.tf; }
+
+  _online(s) { return this.clock - s.lastPacket < 1; }
+
+  _restMode() { return Object.keys(this.calibration.sensors).length ? 'run' : 'idle'; }
+
+  _detecting() { return (this.mode === 'run' || this.mode === 'test' || this.mode === 'quiet') && !this.capture; }
+
+  // One datagram from a sensor. now: seconds on the monotonic clock.
+  feed(id, buf, now) {
+    if (now === undefined) now = this._now();
+    if (now > this.clock) this.clock = now;
+    let s = this.sensors.get(id);
+    if (!s) {
+      if (!pavo.isPacket(buf) || this.sensors.size >= MAX_SENSORS) { this.stray++; return; }
+      s = this._addSensor(id);
+    }
+    const before = s.asm.packets;
+    const scan = s.asm.add(buf, now);
+    if (s.asm.packets === before) return;        // not a data packet
+    s.lastPacket = now;
+    s.packets++;
+    if (s.rec) { s.rec.write(buf); this.recording.packets++; }
+    const streamed = this._detecting() && this.settings.fastPath && this._ready(s);
+    if (streamed) this._stream(s, buf, now);
+    else if (s.revOpen) { s.revOpen = false; s.det.abortRevolution(); }
+    if (scan) this._scan(s, scan, now, streamed);
+  }
+
+  // Low-latency path: look at each point as its packet arrives and let a finished cluster
+  // leave at once, instead of waiting for the revolution to end.
+  _stream(s, buf, now) {
+    const p = pavo.parsePacket(buf, this._holder);
+    const stamp = s.asm.stamp, dt = s.asm.pointDt, det = s.det;
+    for (let k = 0; k < pavo.POINTS; k++) {
+      const az = p.az[k];
+      const inside = az >= pavo.FOV_MIN && az <= pavo.FOV_MAX;
+      if (s.revOpen && (!inside || az < s.lastStreamAz)) {
+        det.endRevolution();
+        s.revOpen = false;
+        this._candidates(det.drain(), now);
+      }
+      s.lastStreamAz = az;
+      if (!inside) continue;
+      if (!s.revOpen) { det.startRevolution(s.asm.step); s.revOpen = true; }
+      det.point(az, p.intensity[k] > 0 ? p.dist[k] : 0, p.intensity[k], stamp - (pavo.POINTS - 1 - k) * dt);
+      if (det.waiting) this._candidates(det.drain(), now);
+    }
+  }
+
+  _candidates(list, now) {
+    for (const c of list) this._apply(this.merger.add(c), now);
+  }
+
+  // One finished scan (also the way in for tests and offline tools that have scans already).
+  feedScan(id, scan, now) {
+    if (now === undefined) now = scan.stamp;
+    if (now > this.clock) this.clock = now;
+    let s = this.sensors.get(id);
+    if (!s) s = this._addSensor(id);
+    s.lastPacket = now;
+    s.packets += Math.round(scan.beams / pavo.POINTS) || 1;
+    this._scan(s, scan, now, false);
+  }
+
+  // streamed: the points of this scan already went through the per-packet path.
+  _scan(s, scan, now, streamed) {
+    s.scans++;
+    if (!scan.complete) s.incomplete++;
+    s.points = s.points ? s.points * 0.9 + scan.n * 0.1 : scan.n;
+    s.beams = scan.beams;
+    s.step = scan.step;
+    // A different step means someone changed the sensor's speed or merge setting: the
+    // stored background no longer describes these beams.
+    s.mismatch = !!(s.bg && s.bg.ready && scan.step > 0 && s.bg.step !== scan.step);
+
+    let result = null;
+    if (this.capture) {
+      if (this.capture.phase === 'capture') {
+        if (!s.cap) { s.cap = new detect.Background(); s.cap.begin(); }
+        s.cap.add(scan);
+      }
+    } else if (this.mode === 'calibrate' && this.session) {
+      result = this._calScan(s, scan, now);
+    } else if (this.mode === 'verify') {
+      if (s.bg && s.bg.ready && !s.mismatch) {
+        result = s.det.process(scan);
+        s.live = result.clusters.filter((c) => c.kind && c.X > -0.5 && c.X < c.W + 0.5 && c.Y > -0.5 && c.Y < c.H + 0.5);
+      }
+    } else if (this._detecting() && this._ready(s) && !streamed) {
+      result = s.det.process(scan);
+      this._candidates(result.candidates, now);
+    }
+    if (this._detecting()) this._apply(this.merger.tick(scan.stamp), now);
+
+    if (now - s.planAt >= PLAN_PERIOD) {
+      s.planAt = now;
+      this._plan(s, scan, result);
+    }
+  }
+
+  // The raw scan for a plan view: x, y in centimetres (sensor frame) and a flag per point
+  // (0 background, 1 foreground). Background points are thinned to about 300.
+  _plan(s, scan, result) {
+    const fg = result && result.ready ? result.fg : s.det.flags(scan);
+    const stride = Math.max(1, Math.ceil(scan.n / 300));
+    const pts = [];
+    for (let i = 0; i < scan.n; i++) {
+      if (!fg[i] && i % stride) continue;
+      pts.push(Math.round(scan.x[i] * 100), Math.round(scan.y[i] * 100), fg[i]);
+    }
+    this._send('lidar.scan', { sensor: s.id, seq: scan.seq, n: scan.n, step: scan.step / 100, pts });
+  }
+
+  _apply(events, now) {
+    for (const e of events) {
+      if (e.type === 'hit') this._hit(e, now);
+      else if (e.type === 'absorb') {
+        for (const id of Object.keys(e.seenBy)) {
+          const s = this.sensors.get(id), seen = e.seenBy[id];
+          if (s && s.bg) s.bg.absorb(seen.az0, seen.az1, seen.range, this.clock);
+        }
+      }
+    }
+  }
+
+  _hit(e, now) {
+    const x = Math.round(e.x * 10000) / 10000, y = Math.round(e.y * 10000) / 10000;
+    // The game first: nothing may sit between the detection and the burst.
+    if (this.mode === 'run') this._send('cmd', { c: 'hit', x, y });
+    const latencyMs = r1((now - e.tSeen) * 1000);
+    this.hits.total++;
+    this.hits.last = { x, y, at: Date.now() };
+    this.latency.push(latencyMs);
+    if (this.latency.length > 200) this.latency.shift();
+    if (this.mode === 'test') { this.test.hits++; this._testPct(); }
+    if (this.mode === 'quiet') this.quiet.hits++;
+    this._send('lidar.hit', {
+      id: e.id, x, y, u: r1(e.u), v: r1(e.v), mode: this.mode, sensor: e.sensor,
+      points: e.n, core: e.core, widthM: r3(e.width), rangeM: r3(e.range), kind: e.kind, confirmed: e.confirmed,
+      intensity: r1(e.intensity), latencyMs,
+      count: this.mode === 'test' ? this.test.hits : this.mode === 'quiet' ? this.quiet.hits : this.hits.total,
+    });
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Clock: everything that depends on time passing
+
+  tick(now) {
+    if (now === undefined) now = this._now();
+    if (now > this.clock) this.clock = now;
+    now = this.clock;
+
+    if (now - this._rateAt >= 1) {
+      const dt = now - this._rateAt;
+      for (const s of this.sensors.values()) {
+        s.pps = this._rateAt < 0 ? 0 : (s.packets - s._p) / dt;
+        s.sps = this._rateAt < 0 ? 0 : (s.scans - s._s) / dt;
+        const scans = s.scans - s._s;
+        s.completeShare = scans > 0 ? 1 - (s.incomplete - s._i) / scans : s.completeShare;
+        s._p = s.packets; s._s = s.scans; s._i = s.incomplete;
+      }
+      this._rateAt = now;
+    }
+
+    const cap = this.capture;
+    if (cap) {
+      if (cap.phase === 'delay' && now - cap.at >= cap.delay) {
+        cap.phase = 'capture'; cap.at = now;
+        for (const s of this.sensors.values()) { s.cap = new detect.Background(); s.cap.begin(); }
+        this._calDirty = true;
+      } else if (cap.phase === 'capture' && now - cap.at >= cap.seconds) {
+        this._finishCapture();
+      }
+    }
+    if (this.session) this._calTick(now);
+    if (this.quiet.running) {
+      this.quiet.remaining = Math.max(0, r1(this.quiet.seconds - (now - this.quiet.startedAt)));
+      if (now - this.quiet.startedAt >= this.quiet.seconds) this._finishQuiet();
+    }
+    if (this.recording.on) {
+      this.recording.remaining = Math.max(0, r1(this.recording.until - now));
+      if (now >= this.recording.until) this._stopRecording();
+    }
+    if (this._detecting()) this._apply(this.merger.tick(now - 0.1), now);
+    if (this.wallPage === 'calibrate' && now - this.lastActivity > IDLE_TIMEOUT && !this.quiet.running) {
+      this.command({ cmd: 'game' });
+    }
+
+    if (this.mode === 'verify' && now - this._liveAt >= LIVE_PERIOD) {
+      this._liveAt = now;
+      const blobs = [];
+      for (const s of this.sensors.values()) {
+        if (!this._online(s)) continue;
+        for (const c of s.live) {
+          blobs.push({ sensor: s.id, x: r3(c.u / calib.STAGE_W), y: r3(c.v / calib.STAGE_H), widthM: r3(c.width), points: c.n, kind: c.kind });
+        }
+      }
+      this._send('lidar.live', { mode: this.mode, blobs });
+    }
+    if (this.session || this.capture ? (this._calDirty || now - this._calAt >= CAL_PERIOD) : this._calDirty) {
+      this._calDirty = false; this._calAt = now;
+      this._send('lidar.cal', this.calState());
+    }
+    if (now - this._statusAt >= STATUS_PERIOD) {
+      this._statusAt = now;
+      this._send('lidar', this.status());
+    }
+  }
+
+  _send(topic, data) { this.emit('msg', topic, data); }
+
+  _setMode(mode) {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    this.merger.reset();
+    for (const s of this.sensors.values()) {
+      s.revOpen = false; s.det.abortRevolution(); s.live = [];
+      s.det.radius = null;
+    }
+    this._statusAt = -1;
+  }
+
+  _nav(to) {
+    this.wallPage = to;
+    this._send('nav', { to });
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Background capture
+
+  _startCapture(delay, then) {
+    this.capture = { phase: delay > 0 ? 'delay' : 'capture', at: this.clock, delay, seconds: this.settings.backgroundSeconds, then };
+    for (const s of this.sensors.values()) {
+      s.cap = null;
+      if (this.capture.phase === 'capture') { s.cap = new detect.Background(); s.cap.begin(); }
+      s.revOpen = false; s.det.abortRevolution();
+    }
+    this.merger.reset();
+  }
+
+  _finishCapture() {
+    const cap = this.capture;
+    this.capture = null;
+    const results = {};
+    let good = 0;
+    // At least half the scans a healthy sensor sends in that time.
+    const need = Math.max(10, Math.floor(cap.seconds * 15));
+    for (const s of this.sensors.values()) {
+      if (!s.cap) continue;
+      const bg = s.cap;
+      s.cap = null;
+      const sum = bg.finish(need);
+      results[s.id] = sum;
+      if (!sum.ok) continue;
+      good++;
+      s.bg = bg;
+      s.mismatch = false;
+      s.det.setBackground(bg);
+      this.backgrounds.sensors[s.id] = bg.toJSON();
+    }
+    if (good) this._save('background', Object.assign(this.backgrounds, { version: 1, savedAt: new Date().toISOString() }));
+    this.lastBackground = { at: new Date().toISOString(), ok: good > 0, sensors: results };
+    this._statusAt = -1;
+    this._calDirty = true;
+    if (cap.then) cap.then(good > 0, results);
+  }
+
+  _save(name, data) {
+    try {
+      writeJson(this.files[name], data);
+    } catch (e) {
+      this.lastError = 'Could not write ' + this.files[name] + ': ' + e.message;
+    }
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Calibration session
+
+  _probe() {
+    const s = this.settings;
+    return { type: s.probe, diameter: s.probeDiameter === null ? s.ballDiameter : s.probeDiameter };
+  }
+
+  _calStart(c) {
+    const preset = c.preset || 'reach';
+    const list = calib.targets(preset, this.settings);
+    if (!list) return { ok: false, error: 'unknown-preset' };
+    if (![...this.sensors.values()].some((s) => this._online(s))) return { ok: false, error: 'no-sensor-data' };
+    const background = c.background !== false;
+    if (!background && ![...this.sensors.values()].some((s) => s.bg && s.bg.ready && !s.mismatch)) return { ok: false, error: 'no-background' };
+    if (this.quiet.running) this._finishQuiet();
+    this.capture = null;
+    this.test.on = false;
+    this.session = {
+      id: ++this.calSeq, preset, phase: 'target', index: -1,
+      targets: list.map((t) => ({ id: t.id, u: t.u, v: t.v, state: 'pending', captures: {} })),
+      fits: {}, primary: null, hint: null, progress: 0, restarts: 0,
+      returnToReview: false, firstCaptureAt: -1, lastNear: -1, capturedAt: -1,
+      startedAt: this.clock, probe: this._probe(),
+    };
+    this._setMode('calibrate');
+    const probe = this.session.probe;
+    for (const s of this.sensors.values()) {
+      s.dwell.reset();
+      s.det.radius = probe.type === 'hand' ? 'auto' : probe.diameter / 2;
+      s.view = { progress: 0, hint: null, blob: null };
+    }
+    this._nav('calibrate');
+    if (background) {
+      this.session.phase = this.settings.backgroundDelay > 0 ? 'clear' : 'background';
+      this._startCapture(this.settings.backgroundDelay, (ok) => {
+        if (!this.session) return;
+        if (!ok) return this._calEnd('failed', 'The sensor sent too few scans for a background.');
+        this._calNext();
+      });
+    } else {
+      this._calNext();
+    }
+    this._calDirty = true;
+    return { ok: true, id: this.session.id };
+  }
+
+  _calEnd(result, reason, extra) {
+    this.session = null;
+    this.capture = null;
+    this.lastCal = Object.assign({ result, reason: reason || null, at: new Date().toISOString() }, extra);
+    this._setMode(result === 'accepted' ? 'verify' : this._restMode());
+    if (this.mode === 'verify' && this.settings.probe === 'hand') for (const s of this.sensors.values()) s.det.radius = 'auto';
+    this._calDirty = true;
+  }
+
+  // Move to the next target that still needs a point, or to the review.
+  _calNext() {
+    const ses = this.session;
+    ses.firstCaptureAt = -1; ses.progress = 0; ses.hint = null; ses.restarts = 0;
+    for (const s of this.sensors.values()) { s.dwell.reset(); s.view = { progress: 0, hint: null, blob: null }; }
+    let next = -1;
+    if (!ses.returnToReview) {
+      for (let i = 0; i < ses.targets.length; i++) if (ses.targets[i].state === 'pending') { next = i; break; }
+    }
+    if (next < 0) { ses.phase = 'review'; ses.index = -1; ses.returnToReview = false; }
+    else { ses.phase = 'target'; ses.index = next; ses.targetAt = this.clock; }
+    this._calFit();
+    this._calDirty = true;
+  }
+
+  _calFit() {
+    const ses = this.session;
+    ses.fits = {};
+    let most = 0;
+    ses.primary = null;
+    for (const s of this.sensors.values()) {
+      const pts = [];
+      for (const t of ses.targets) {
+        const c = t.captures[s.id];
+        if (c) pts.push({ id: t.id, x: c.x, y: c.y, u: t.u, v: t.v });
+      }
+      if (pts.length > most) { most = pts.length; ses.primary = s.id; }
+      if (pts.length >= 2) ses.fits[s.id] = calib.solve(pts, { wallWidth: this.settings.wallWidth, probe: ses.probe.type });
+    }
+    // Residuals onto the targets, from the sensor with the most points.
+    const fit = ses.primary && ses.fits[ses.primary];
+    for (const t of ses.targets) {
+      const p = fit && fit.ok ? fit.points.find((q) => q.id === t.id) : null;
+      t.residualCm = p ? p.residualCm : null;
+      t.flagged = p ? p.flagged : false;
+    }
+  }
+
+  // A blob the size of the probe? Wide things (arms, bodies) and specks are not.
+  _probeSized(c, stepRad) {
+    const probe = this.session.probe;
+    const d = probe.type === 'hand' ? 0.12 : probe.diameter;
+    const need = Math.max(2, Math.min(8, Math.floor(0.5 * d / (stepRad * c.range))));
+    return c.core >= need && c.width >= 0.04 && c.width <= d + 0.10;
+  }
+
+  _calScan(s, scan, now) {
+    const ses = this.session;
+    if (!s.bg || !s.bg.ready || s.mismatch) return null;
+    if (ses.phase !== 'target' && ses.phase !== 'lift') return null;
+    const result = s.det.process(scan);
+    const stepRad = scan.step / 100 * DEG;
+    const target = ses.targets[ses.index];
+    if (ses.phase === 'lift') {
+      // Wait until the probe (or the hand that held it) has left the last target.
+      const c = target && target.captures[s.id];
+      if (c && result.clusters.some((k) => Math.hypot(k.x - c.x, k.y - c.y) < 0.5)) ses.lastNear = now;
+      return result;
+    }
+    s.dwell.update(result.clusters.filter((c) => this._probeSized(c, stepRad)), scan.stamp, stepRad);
+    if (target.captures[s.id]) return result;
+
+    // Which of the blobs can be the probe on this target?
+    const mine = [];
+    for (const t of ses.targets) if (t.captures[s.id]) mine.push({ t, c: t.captures[s.id] });
+    let tracks = s.dwell.tracks.filter((tr) => scan.stamp - tr.since >= 0.3 && tr.missed <= 1);
+    const fit = ses.fits[s.id];
+    if (mine.length === 1) {
+      // One point so far: the probe must be the right distance from it.
+      const pxPerM = calib.STAGE_W / this.settings.wallWidth;
+      const want = Math.hypot(target.u - mine[0].t.u, target.v - mine[0].t.v) / pxPerM;
+      tracks = tracks.filter((tr) => Math.abs(Math.hypot(tr.mx - mine[0].c.x, tr.my - mine[0].c.y) - want) <= 0.06 * want + 0.15);
+    } else if (mine.length >= 2 && fit && fit.ok) {
+      // A provisional fit says where the target is in the sensor's frame.
+      const maps = fit.mirrorDecided === 'undecided' ? [fit.alternatives.plain, fit.alternatives.mirrored] : [fit.matrix];
+      const gate = mine.length >= 4 ? 0.30 : 0.35;
+      const spots = maps.map((m) => { const inv = calib.invert(m); return inv ? calib.apply(inv, target.u, target.v) : null; }).filter(Boolean);
+      tracks = tracks.filter((tr) => spots.some((p) => Math.hypot(tr.mx - p.u, tr.my - p.v) <= gate));
+    }
+    const view = s.view;
+    view.blob = null;
+    // Two blobs that could both be the probe: take neither and say so. Guessing here would
+    // put a wrong point into the fit.
+    if (tracks.length !== 1) {
+      view.progress = 0;
+      // Nothing usable for a while: the probe may not reach into the scan plane at all.
+      view.hint = tracks.length > 1 ? 'two-objects' : now - ses.targetAt > 6 ? 'not-seen' : null;
+      return result;
+    }
+    const tr = tracks[0];
+    const held = scan.stamp - tr.since - 0.3;
+    const share = tr.xs.length / tr.scans;
+    view.hint = tr.restarts >= 3 ? 'brace-the-probe' : null;
+    view.progress = Math.max(0, Math.min(1, held / this.settings.dwellTime));
+    if (fit && fit.ok && fit.mirrorDecided !== 'undecided') {
+      const q = calib.apply(fit.matrix, tr.mx, tr.my);
+      view.blob = { x: r3(q.u / calib.STAGE_W), y: r3(q.v / calib.STAGE_H) };
+    }
+    ses.restarts = Math.max(ses.restarts, tr.restarts);
+    if (view.progress >= 1 && share >= 0.8) {
+      target.captures[s.id] = { x: tr.mx, y: tr.my, spreadCm: r1(tr.spread * 100), scans: tr.xs.length, rangeM: r3(tr.range), widthM: r3(tr.width) };
+      if (ses.firstCaptureAt < 0) ses.firstCaptureAt = now;
+      this.lastActivity = now;
+    }
+    return result;
+  }
+
+  _calTick(now) {
+    const ses = this.session;
+    if (ses.phase === 'clear' && this.capture && this.capture.phase === 'capture') ses.phase = 'background';
+    if (ses.phase === 'target') {
+      const target = ses.targets[ses.index];
+      const active = [...this.sensors.values()].filter((s) => this._online(s) && s.bg && s.bg.ready && !s.mismatch);
+      let progress = 0, hint = active.length ? null : 'no-data';
+      for (const s of active) { progress = Math.max(progress, target.captures[s.id] ? 1 : s.view.progress); hint = hint || s.view.hint; }
+      ses.progress = progress; ses.hint = hint;
+      // Done when every sensor has the point; a sensor that cannot see it is not waited
+      // for longer than a second and a half.
+      if (ses.firstCaptureAt >= 0 && (active.every((s) => target.captures[s.id]) || now - ses.firstCaptureAt > 1.5)) {
+        target.state = 'done';
+        ses.phase = 'lift'; ses.capturedAt = now; ses.lastNear = now; ses.progress = 1; ses.hint = null;
+        this._calFit();
+        this._calDirty = true;
+      }
+    } else if (ses.phase === 'lift') {
+      if (now - ses.lastNear >= 0.5) this._calNext();
+      else if (now - ses.capturedAt > 3) ses.hint = 'remove-probe';
+    }
+  }
+
+  // What the wall and the phone show during calibration (topic lidar.cal).
+  calState() {
+    const ses = this.session;
+    const cap = this.capture;
+    if (!ses) {
+      // A background capture on its own also needs the wall to say "step away".
+      const capture = cap ? { phase: cap.phase, countdown: r1(Math.max(0, (cap.phase === 'delay' ? cap.delay : cap.seconds) - (this.clock - cap.at))) } : null;
+      return { active: false, last: this.lastCal, capture };
+    }
+    let countdown = null;
+    if (cap) countdown = r1(Math.max(0, (cap.phase === 'delay' ? cap.delay : cap.seconds) - (this.clock - cap.at)));
+    const fit = ses.primary ? ses.fits[ses.primary] : null;
+    const primary = ses.primary ? this.sensors.get(ses.primary) : null;
+    const done = ses.targets.filter((t) => t.state === 'done').length;
+    const out = {
+      active: true,
+      id: ses.id,
+      preset: ses.preset,
+      phase: ses.phase,
+      countdown,
+      index: ses.index,
+      progress: Math.round(ses.progress * 100) / 100,
+      hint: ses.hint,
+      restarts: ses.restarts,
+      blob: ses.phase === 'target' && primary ? primary.view.blob : null,
+      probe: ses.probe,
+      done,
+      targets: ses.targets.map((t, i) => ({
+        index: i, u: t.u, v: t.v, x: r3(t.u / calib.STAGE_W), y: r3(t.v / calib.STAGE_H),
+        state: i === ses.index && (ses.phase === 'target') ? 'current' : t.state,
+        residualCm: t.residualCm === undefined ? null : t.residualCm,
+        flagged: !!t.flagged,
+        sensors: Object.keys(t.captures),
+      })),
+      fit: fit ? this._fitSummary(fit) : null,
+      canAccept: ses.phase === 'review' && !!(fit && fit.ok),
+      needForce: !!(fit && fit.ok && fit.level === 'red'),
+    };
+    if (Object.keys(ses.fits).length > 1) {
+      out.fits = {};
+      for (const id of Object.keys(ses.fits)) out.fits[id] = this._fitSummary(ses.fits[id]);
+    }
+    return out;
+  }
+
+  _fitSummary(fit) {
+    if (!fit || !fit.ok) return { ok: false, error: fit ? fit.error : 'no-fit' };
+    return {
+      ok: true, n: fit.n, model: fit.model, reason: fit.reason, mirror: fit.mirror, mirrorDecided: fit.mirrorDecided,
+      rmsCm: fit.rmsCm, looRmsCm: fit.looRmsCm, worstCm: fit.worstCm, widthM: fit.widthM, heightM: fit.heightM,
+      scale: r3(fit.scale), rotationDeg: fit.rotationDeg, stretch: fit.stretch, sensor: fit.sensor,
+      outliers: fit.outliers, level: fit.level, checks: fit.checks, compare: fit.compare,
+      points: fit.points.map((p) => ({ id: p.id, residualCm: p.residualCm, duCm: p.duCm, dvCm: p.dvCm, looCm: p.looCm, flagged: p.flagged })),
+    };
+  }
+
+  _calAccept(c) {
+    const ses = this.session;
+    if (!ses) return { ok: false, error: 'no-session' };
+    if (ses.phase !== 'review') return { ok: false, error: 'not-in-review' };
+    const fit = ses.primary && ses.fits[ses.primary];
+    if (!fit || !fit.ok) return { ok: false, error: 'no-fit' };
+    if (fit.level === 'red' && !c.force) return { ok: false, error: 'needs-force', checks: fit.checks.filter((k) => k.level === 'red') };
+    const saved = [];
+    for (const id of Object.keys(ses.fits)) {
+      const f = ses.fits[id];
+      if (!f.ok || (id !== ses.primary && f.level === 'red')) continue;
+      this.calibration.sensors[id] = {
+        fit: f, preset: ses.preset, probe: ses.probe, acceptedAt: new Date().toISOString(),
+        forced: f.level === 'red', viewport: this.viewports.calibrate,
+      };
+      const s = this.sensors.get(id);
+      if (s) s.det.setTransform(f);
+      saved.push(id);
+    }
+    this.calibration.version = 1;
+    this.calibration.savedAt = new Date().toISOString();
+    this.calibration.stage = { w: calib.STAGE_W, h: calib.STAGE_H };
+    this._save('calibration', this.calibration);
+    this._calEnd('accepted', null, { sensors: saved, fit: this._fitSummary(fit) });
+    return { ok: true, sensors: saved, mode: this.mode };
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Quiet check, throw test, recording
+
+  _testPct() {
+    const t = this.test;
+    t.pct = t.thrown > 0 ? Math.round(t.hits / t.thrown * 1000) / 10 : null;
+  }
+
+  _finishQuiet() {
+    const q = this.quiet;
+    if (!q.running) return;
+    q.running = false;
+    let short = 0, long = 0, disturbed = 0;
+    for (const s of this.sensors.values()) {
+      short = Math.max(short, s.det.maxShort); long = Math.max(long, s.det.maxLong);
+      disturbed += s.det.disturbed - (s._disturbedAtQuiet || 0);
+    }
+    q.result = {
+      seconds: r1(Math.min(q.seconds, this.clock - q.startedAt)), hits: q.hits, pass: q.hits === 0,
+      // How far steady background directions strayed from what was learned. Compare the
+      // "nearer" figure with the margin: it should stay well below it.
+      worstNearerCm: r1(short * 100), worstFartherCm: r1(long * 100), marginCm: r1(this.settings.margin * 100),
+      disturbedScans: disturbed, singleBeamSightings: this.merger.counters.weak - q.weakAtStart,
+      finishedAt: new Date().toISOString(),
+    };
+    q.remaining = 0;
+    this._setMode(q.prevMode === 'quiet' ? this._restMode() : q.prevMode);
+  }
+
+  _stopRecording() {
+    for (const s of this.sensors.values()) if (s.rec) { s.rec.close(); s.rec = null; }
+    this.recording.on = false;
+    this.recording.remaining = 0;
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Commands (POST /api/lidar/cmd)
+
+  command(c) {
+    if (!c || typeof c.cmd !== 'string') return { ok: false, error: 'bad-command' };
+    if (c.cmd !== 'viewport') this.lastActivity = this.clock;
+    this._statusAt = -1;
+    const anyReady = () => [...this.sensors.values()].some((s) => this._ready(s));
+    switch (c.cmd) {
+      case 'background': {
+        if (this.session) return { ok: false, error: 'calibration-running' };
+        if (![...this.sensors.values()].some((s) => this._online(s))) return { ok: false, error: 'no-sensor-data' };
+        if (this.quiet.running) this._finishQuiet();
+        const delay = typeof c.delay === 'number' ? Math.max(0, Math.min(30, c.delay)) : this.settings.backgroundDelay;
+        this._startCapture(delay, null);
+        this._nav('calibrate');
+        return { ok: true, delay, seconds: this.settings.backgroundSeconds };
+      }
+      case 'calibrate':
+        if (this.session) this._calEnd('cancelled', 'restarted');
+        return this._calStart(c);
+      case 'skip': {
+        const ses = this.session;
+        if (!ses || (ses.phase !== 'target' && ses.phase !== 'lift')) return { ok: false, error: 'no-target' };
+        const t = ses.targets[ses.index];
+        if (t.state !== 'done') { t.state = 'skipped'; t.captures = {}; }
+        this._calNext();
+        return { ok: true };
+      }
+      case 'redo': {
+        const ses = this.session;
+        if (!ses || !['target', 'lift', 'review'].includes(ses.phase)) return { ok: false, error: 'no-session' };
+        const i = c.index === undefined ? ses.index : c.index;
+        const t = ses.targets[i];
+        if (!t) return { ok: false, error: 'bad-index' };
+        if (ses.phase === 'review') ses.returnToReview = true;
+        t.state = 'pending'; t.captures = {};
+        ses.phase = 'target'; ses.index = i; ses.targetAt = this.clock; ses.firstCaptureAt = -1; ses.progress = 0; ses.hint = null; ses.restarts = 0;
+        for (const s of this.sensors.values()) { s.dwell.reset(); s.view = { progress: 0, hint: null, blob: null }; }
+        this._calFit();
+        this._calDirty = true;
+        return { ok: true, index: i };
+      }
+      case 'finish': {
+        const ses = this.session;
+        if (!ses || (ses.phase !== 'target' && ses.phase !== 'lift')) return { ok: false, error: 'no-target' };
+        ses.returnToReview = true;
+        this._calNext();
+        return { ok: true };
+      }
+      case 'cancel':
+        if (this.session) { this._calEnd('cancelled'); return { ok: true }; }
+        if (this.capture) { this.capture = null; for (const s of this.sensors.values()) s.cap = null; return { ok: true }; }
+        return { ok: false, error: 'nothing-to-cancel' };
+      case 'accept':
+        return this._calAccept(c);
+      case 'verify':
+        if (this.session) return { ok: false, error: 'calibration-running' };
+        if (c.on === false) { if (this.mode === 'verify') this._setMode(this._restMode()); return { ok: true, mode: this.mode }; }
+        if (!anyReady()) return { ok: false, error: 'not-calibrated' };
+        if (this.quiet.running) this._finishQuiet();
+        this.test.on = false;
+        this._setMode('verify');
+        if (this.settings.probe === 'hand') for (const s of this.sensors.values()) s.det.radius = 'auto';
+        this._nav('calibrate');
+        return { ok: true, mode: this.mode };
+      case 'test':
+        if (this.session) return { ok: false, error: 'calibration-running' };
+        if (typeof c.thrown === 'number' && c.thrown >= 0) { this.test.thrown = Math.round(c.thrown); this._testPct(); }
+        if (c.on === true) {
+          if (!anyReady()) return { ok: false, error: 'not-calibrated' };
+          if (this.quiet.running) this._finishQuiet();
+          this.test = { on: true, hits: 0, thrown: null, pct: null };
+          this._setMode('test');
+          this._nav('calibrate');
+        } else if (c.on === false) {
+          this.test.on = false;
+          if (this.mode === 'test') this._setMode(this._restMode());
+        } else if (c.reset) {
+          this.test.hits = 0; this.test.thrown = null; this.test.pct = null;
+        }
+        return { ok: true, mode: this.mode, test: this.test };
+      case 'quiet': {
+        if (c.stop) { this._finishQuiet(); return { ok: true, quiet: this.quiet }; }
+        if (this.session) return { ok: false, error: 'calibration-running' };
+        if (!anyReady()) return { ok: false, error: 'not-calibrated' };
+        if (this.quiet.running) this._finishQuiet();
+        const seconds = Math.max(5, Math.min(7200, Number(c.seconds) || 60));
+        this.test.on = false;
+        const prev = this.mode === 'test' || this.mode === 'verify' ? this._restMode() : this.mode;
+        this.quiet = { running: true, seconds, remaining: seconds, hits: 0, result: null, startedAt: this.clock, prevMode: prev, weakAtStart: this.merger.counters.weak };
+        for (const s of this.sensors.values()) { s.det.resetDeviation(); s._disturbedAtQuiet = s.det.disturbed; }
+        this._setMode('quiet');
+        return { ok: true, seconds };
+      }
+      case 'record': {
+        if (c.stop) { this._stopRecording(); return { ok: true, files: this.recording.files.map((f) => path.basename(f)) }; }
+        if (this.recording.on) this._stopRecording();
+        const seconds = Math.max(1, Math.min(3600, Number(c.seconds) || 30));
+        const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+        const files = [];
+        for (const s of this.sensors.values()) {
+          if (!this._online(s)) continue;
+          const file = path.join(this.files.recordings, stamp + '-' + s.id.replace(/[^A-Za-z0-9]+/g, '_') + '.pavo');
+          try { s.rec = new pavo.Recorder(file); files.push(file); } catch (e) { this.lastError = 'Could not record to ' + file + ': ' + e.message; }
+        }
+        if (!files.length) return { ok: false, error: 'no-sensor-data' };
+        this.recording = { on: true, files, remaining: seconds, until: this.clock + seconds, packets: 0 };
+        return { ok: true, seconds, files: files.map((f) => path.basename(f)), folder: this.files.recordings };
+      }
+      case 'settings': {
+        const rejected = [];
+        if (c.reset) this.settings = defaults();
+        if (c.set && typeof c.set === 'object') {
+          for (const key of Object.keys(c.set)) {
+            const r = checkSetting(key, c.set[key]);
+            if (r.ok) this.settings[key] = r.value; else rejected.push(key);
+          }
+        }
+        this._save('settings', this.settings);
+        this.merger.configure(this.settings);
+        for (const s of this.sensors.values()) s.det.configure(this.settings);
+        return { ok: true, settings: this.settings, rejected };
+      }
+      case 'game':
+        if (this.session) this._calEnd('cancelled', 'left for the game');
+        if (this.quiet.running) this._finishQuiet();
+        this.capture = null;
+        this.test.on = false;
+        this._setMode(this._restMode());
+        this._nav('game');
+        return { ok: true, mode: this.mode };
+      case 'nav':
+        if (c.to !== 'calibrate' && c.to !== 'game') return { ok: false, error: 'bad-page' };
+        this._nav(c.to);
+        return { ok: true };
+      case 'viewport': {
+        if (c.page !== 'game' && c.page !== 'calibrate') return { ok: false, error: 'bad-page' };
+        const w = Number(c.w), h = Number(c.h);
+        if (!(w > 0 && h > 0)) return { ok: false, error: 'bad-size' };
+        this.viewports[c.page] = { w: Math.round(w), h: Math.round(h), dpr: Number(c.dpr) || 1 };
+        return { ok: true };
+      }
+      case 'adopt': {
+        // Move a stored calibration to another sensor address (the unit got a new address,
+        // or a recording of it is being replayed).
+        const from = this.calibration.sensors[c.from];
+        if (!from || typeof c.to !== 'string' || !c.to) return { ok: false, error: 'bad-sensor' };
+        this.calibration.sensors[c.to] = from;
+        delete this.calibration.sensors[c.from];
+        this._save('calibration', this.calibration);
+        const s = this.sensors.get(c.to);
+        if (s) s.det.setTransform(from.fit);
+        const old = this.sensors.get(c.from);
+        if (old) old.det.setTransform(null);
+        if (this.mode === 'idle') this._setMode(this._restMode());
+        return { ok: true };
+      }
+      case 'forget': {
+        if (!this.calibration.sensors[c.sensor]) return { ok: false, error: 'bad-sensor' };
+        delete this.calibration.sensors[c.sensor];
+        this._save('calibration', this.calibration);
+        const s = this.sensors.get(c.sensor);
+        if (s) s.det.setTransform(null);
+        if (!this.session && this.mode !== 'idle' && !Object.keys(this.calibration.sensors).length) this._setMode('idle');
+        return { ok: true };
+      }
+      default:
+        return { ok: false, error: 'unknown-command' };
+    }
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Status (topic lidar) and the full snapshot (GET /api/lidar/state)
+
+  status() {
+    const now = this.clock;
+    const sensors = [];
+    const warnings = [];
+    const warn = (code, text, sensor) => warnings.push(sensor ? { code, text, sensor } : { code, text });
+    for (const s of this.sensors.values()) {
+      const online = this._online(s);
+      const cal = this.calibration.sensors[s.id];
+      const bg = s.bg && s.bg.ready ? s.bg : null;
+      const codes = [];
+      const w = (code, text) => { codes.push(code); warn(code, text, s.id); };
+      if (!online) w('no-data', 'No packets from this sensor.');
+      else {
+        if (s.sps > 0 && s.sps < 28) w('slow-scan', 'Scan rate is ' + s.sps.toFixed(1) + ' Hz. Set the motor to 30 Hz in PavoView: slower scans miss more balls.');
+        if (s.completeShare < 0.95) w('packet-loss', 'Packets are being lost (' + Math.round((1 - s.completeShare) * 100) + '% of scans incomplete).');
+        if (!s.asm.trusted) w('clock', 'Packets arrive late; the sensor clock is not being used.');
+      }
+      if (!bg) w('no-background', 'No background yet: capture one with the wall area empty.');
+      else if (s.mismatch) w('background-mismatch', 'The sensor resolution changed since the background was captured: capture it again.');
+      else if (s.det.stale) w('background-stale', 'The empty scene no longer matches the background: capture it again.');
+      if (!cal) w('not-calibrated', 'This sensor is not calibrated.');
+      sensors.push({
+        id: s.id, online, ageS: r1(now - s.lastPacket),
+        packetsPerS: Math.round(s.pps), scansPerS: r1(s.sps), pointsPerScan: Math.round(s.points),
+        beams: s.beams, stepDeg: s.step / 100, completeShare: Math.round(s.completeShare * 100) / 100,
+        lostPackets: s.asm.gaps, clockTrusted: s.asm.trusted,
+        background: bg ? { ready: true, scans: bg.scans, capturedAt: bg.capturedAt, absorbed: bg.patches.length, matches: !s.mismatch, stale: s.det.stale } : { ready: false },
+        calibrated: !!cal,
+        fit: cal ? { model: cal.fit.model, mirror: cal.fit.mirror, rmsCm: cal.fit.rmsCm, widthM: cal.fit.widthM, level: cal.fit.level, points: cal.fit.n, acceptedAt: cal.acceptedAt } : null,
+        disturbedScans: s.det.disturbed,
+        recording: !!s.rec,
+        warnings: codes,
+      });
+    }
+    for (const id of Object.keys(this.calibration.sensors)) {
+      if (!this.sensors.has(id)) warn('sensor-missing', 'The calibrated sensor ' + id + ' has not sent anything since the server started.', id);
+    }
+    if (this.stray > 200 && !this.sensors.size) warn('unknown-packets', 'Data is arriving on the sensor port but it is not in the PAVO packet format.');
+    if (this.sourceState.state === 'error') warn('source', 'Sensor input: ' + this.sourceState.error);
+    if (this.lastError) warn(this.faults ? 'internal' : 'disk', this.lastError);
+    const ball = this.settings.ballDiameter, offset = this.settings.planeOffset;
+    if (offset < 0.5 * ball || offset > 0.8 * ball) {
+      warn('plane-offset', 'The plane offset setting is ' + Math.round(offset * 100) + ' cm for a ' + Math.round(ball * 100) + ' cm ball. Fewest balls are missed with the scan plane about 0.65 ball diameters from the wall (' + Math.round(ball * 65) + ' cm).');
+    }
+    const noData = !sensors.some((s) => s.online);
+    const lat = this.latency.slice().sort((a, b) => a - b);
+    const vp = this._layout();
+    if (vp.changed) warn('layout-changed', 'The game page is ' + vp.game.w + ' x ' + vp.game.h + ' but the wall was calibrated at ' + vp.calibrated.w + ' x ' + vp.calibrated.h + ': hits will be off. Use the same full-screen mode for both.');
+    const cap = this.capture;
+    return {
+      enabled: true,
+      mode: this.mode,
+      wallPage: this.wallPage,
+      source: { type: this.source.type, port: this.source.port || null, address: this.source.address || null, file: this.source.file || null, state: this.sourceState.state, error: this.sourceState.error },
+      calibrated: Object.keys(this.calibration.sensors).length > 0,
+      detecting: this._detecting() && [...this.sensors.values()].some((s) => this._ready(s) && this._online(s)),
+      sensors,
+      noData,
+      hints: noData ? NO_DATA_HINTS : [],
+      capture: cap ? { phase: cap.phase, remaining: r1(Math.max(0, (cap.phase === 'delay' ? cap.delay : cap.seconds) - (now - cap.at))) } : null,
+      hits: { total: this.hits.total, last: this.hits.last },
+      latency: lat.length ? { lastMs: this.latency[this.latency.length - 1], medianMs: lat[lat.length >> 1], p95Ms: lat[Math.min(lat.length - 1, Math.floor(lat.length * 0.95))], n: lat.length } : null,
+      obstructions: this.merger.obstructions(),
+      counters: Object.assign({ stray: this.stray, faults: this.faults }, this.merger.counters),
+      test: this.test,
+      quiet: { running: this.quiet.running, seconds: this.quiet.seconds, remaining: this.quiet.remaining, hits: this.quiet.hits, result: this.quiet.result },
+      recording: { on: this.recording.on, remaining: this.recording.remaining, packets: this.recording.packets, files: this.recording.files.map((f) => path.basename(f)) },
+      wall: vp,
+      warnings,
+    };
+  }
+
+  _layout() {
+    let calibrated = null;
+    for (const id of Object.keys(this.calibration.sensors)) calibrated = calibrated || this.calibration.sensors[id].viewport || null;
+    const game = this.viewports.game;
+    const changed = !!(calibrated && game && (Math.abs(calibrated.w - game.w) > 2 || Math.abs(calibrated.h - game.h) > 2));
+    return { game, calibrate: this.viewports.calibrate, calibrated, changed };
+  }
+
+  state() {
+    const calibration = {};
+    for (const id of Object.keys(this.calibration.sensors)) {
+      const c = this.calibration.sensors[id];
+      const s = this.sensors.get(id);
+      const inv = c.fit.inverse || calib.invert(c.fit.matrix);
+      // The wall rectangle in the sensor's own frame, for drawing it on the plan view.
+      const outline = inv ? [[0, 0], [calib.STAGE_W, 0], [calib.STAGE_W, calib.STAGE_H], [0, calib.STAGE_H]].map(([u, v]) => {
+        const p = calib.apply(inv, u, v);
+        return [r3(p.u), r3(p.v)];
+      }) : null;
+      calibration[id] = {
+        fit: c.fit, preset: c.preset, probe: c.probe, acceptedAt: c.acceptedAt, forced: !!c.forced, viewport: c.viewport || null,
+        wallOutline: outline,
+        coverage: s ? s.det.coverage() : null,
+      };
+    }
+    const backgrounds = {};
+    for (const s of this.sensors.values()) backgrounds[s.id] = s.bg ? s.bg.summary() : { ready: false };
+    const d = detect.resolve(this.settings);
+    return {
+      status: this.status(),
+      cal: this.calState(),
+      settings: this.settings,
+      derived: { bottomStrip: d.bottomStrip, mergeGate: d.mergeGate, probeDiameter: this._probe().diameter },
+      settingsSpec: SETTINGS,
+      calibration,
+      backgrounds,
+      lastBackground: this.lastBackground,
+      presets: { reach: calib.targets('reach', this.settings), full: calib.targets('full', this.settings) },
+      stage: { w: calib.STAGE_W, h: calib.STAGE_H },
+    };
+  }
+}
+
+module.exports = { Bridge, SETTINGS, defaults, NO_DATA_HINTS };

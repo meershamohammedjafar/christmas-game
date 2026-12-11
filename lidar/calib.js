@@ -367,13 +367,13 @@ function targets(preset, options) {
     list = [[cols[0], bottom], [cols[3], bottom], [cols[3], top], [cols[0], top],
       [cols[0], mid], [midCol, top], [midCol, bottom], [cols[3], mid]];
   } else if (preset === 'reach') {
-    // Rows measured down from the top edge. The lower row sits 0.4 m above the bottom edge
-    // (higher if the wall starts at the floor and that would be hard to press), the upper
-    // row at reach height, kept on the wall and at least 0.5 m above the lower row.
-    const lower = wallH - Math.max(0.3, 0.4);
-    let upper = wallH - (o.reachHeight - o.wallBottom);
-    upper = Math.min(upper, lower - 0.5);
-    upper = Math.max(upper, Math.min(0.4, wallH * 0.1));
+    // Heights above the wall's bottom edge. The upper row is as high as the technician can
+    // press the probe; the lower row 0.4 m up (0.3 m when the reachable band is narrow, as on
+    // a wall that starts a metre above the floor). The rows stay 0.5 m apart and on the wall.
+    const reach = o.reachHeight - o.wallBottom;
+    const lowerUp = Math.min(0.4, Math.max(0.3, reach - 0.5));
+    const upperUp = Math.min(wallH - Math.min(0.4, wallH * 0.1), Math.max(reach, lowerUp + 0.5));
+    const lower = wallH - lowerUp, upper = wallH - upperUp;
     list = [[cols[0], lower], [cols[3], lower], [cols[3], upper], [cols[0], upper],
       [cols[1], upper], [cols[1], lower], [cols[2], lower], [cols[2], upper]];
   } else {

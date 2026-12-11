@@ -44,7 +44,8 @@ const DEFAULTS = {
   maskMargin: 0.30,        // m around an obstruction where nothing fires
   absorbAfter: 20,         // s a motionless obstruction stays before it joins the background
   maxHitsPerSecond: 8,
-  bounceGuard: 1.5,        // s after a hit: ignore the same ball coming up off the floor (0 = off)
+  bounceGuard: 0,          // s after a hit in which a new sighting low on the wall under it is
+                           // ignored (the same ball coming up off the floor); 0 = off
 };
 
 // Fills in the derived values. Returns a new object; unknown keys are kept.
@@ -87,7 +88,7 @@ class Background {
     this.spread = null;          // median minus 5th percentile
     // per raster cell:
     this.ref = new Float32Array(NFINE).fill(Infinity);
-    this.own = new Float32Array(NFINE).fill(NaN);    // median of the direction at this angle
+    this.own = new Float32Array(NFINE).fill(NaN);    // what this angle normally reads (median)
     this.extra = new Float32Array(NFINE);            // added margin for jittery directions
     this.edge = new Uint8Array(NFINE);
     this.patch = new Float32Array(NFINE).fill(Infinity);   // absorbed obstructions
@@ -173,8 +174,15 @@ class Background {
       this.ref[b] = near;
       this.edge[b] = valid > 0 && (unsteady > 0 || far - near > Math.max(0.08, 0.03 * near)) ? 1 : 0;
       this.extra[b] = Math.min(0.15, 2 * Math.max(0, jitter - 0.01));
-      const j = Math.round((az - this.az0) / step);
-      this.own[b] = j >= 0 && j < nd && this.p5[j] > 0 ? this.mid[j] : NaN;
+      // What this exact angle normally reads: between two steady neighbours, a straight
+      // line (a floor seen at a slant changes by centimetres per beam step).
+      const f = (az - this.az0) / step;
+      const j0 = Math.floor(f), j1 = j0 + 1;
+      const ok0 = j0 >= 0 && j0 < nd && this.p5[j0] > 0, ok1 = j1 >= 0 && j1 < nd && this.p5[j1] > 0;
+      if (ok0 && ok1) this.own[b] = this.mid[j0] + (this.mid[j1] - this.mid[j0]) * (f - j0);
+      else if (ok0 && f - j0 <= 0.5) this.own[b] = this.mid[j0];
+      else if (ok1 && j1 - f <= 0.5) this.own[b] = this.mid[j1];
+      else this.own[b] = NaN;
     }
     this.ready = true;
   }
@@ -295,7 +303,7 @@ class Detector {
     this.s = resolve(o.settings);
     this.bg = o.background || null;
     this.tf = null;
-    this.radius = null;            // push-out radius; null = half the ball diameter
+    this.radius = null;            // push-out radius in metres; null = half the ball diameter; 'auto'
     this.anchor = new Uint8Array(NFINE);
     this.anchors = 0;
     // scene-moved guard
@@ -355,10 +363,11 @@ class Detector {
   // step: azimuth step between points (scan.step, 0.01 deg).
   startRevolution(step) {
     this._rev = {
-      step, stepRad: step / 100 * DEG, maxGap: 2.5 * step,
+      step, stepRad: step / 100 * DEG,
       open: null, clusters: [], fg: 0,
       seen: 0, long: 0, balls: 0,
       blocked: this.holdoff > 0,
+      whole: false, complete: false,
     };
     this._out.length = 0;
     this._patchSeen();
@@ -368,10 +377,12 @@ class Detector {
   // Finished candidates collect in the list drain() returns.
   point(az, dist, intensity, t) {
     const r = this._rev, bg = this.bg;
-    if (r.open && az - r.open.azLast > r.maxGap) this._close();
-    if (!(dist > 0) || intensity < this.s.minIntensity) return 0;
+    this._t = t;
+    if (r.open && az - r.open.azLast > r.open.maxGap) this._close();
     const b = Math.round((az - FOV_MIN) / FINE);
     if (b < 0 || b >= NFINE) return 0;
+    if (bg.patches.length) this._patchPoint(b, dist);
+    if (!(dist > 0) || intensity < this.s.minIntensity) return 0;
     let margin = this.s.margin + 0.005 * dist + bg.extra[b];
     if (bg.edge[b] && margin < this.s.edgeMargin) margin = this.s.edgeMargin;
 
@@ -382,30 +393,32 @@ class Detector {
       if (-dev > this.maxLong) this.maxLong = -dev;
       if (this.anchor[b]) { r.seen++; if (-dev > margin / 2) r.long++; }
     }
-    if (bg.patches.length) this._patchPoint(b, dist);
 
     const ref = bg.patch[b] < bg.ref[b] ? bg.patch[b] : bg.ref[b];
     if (ref !== Infinity && !(dist < ref - margin)) return 0;
 
     r.fg++;
-    const o = r.open;
-    if (o) {
-      const turn = (az - o.azLast) / 100 * DEG;
-      const gap = Math.sqrt(dist * dist + o.distLast * o.distLast - 2 * dist * o.distLast * Math.cos(turn));
-      // 5 cm of slack on the range step: a ball's far edge and noise can stretch it.
-      if (gap > Math.max(0.08, 2.2 * r.stepRad * dist) + Math.abs(dist - o.distLast) * 0 && gap > this.s.ballDiameter + 0.05) this._close();
-      else if (Math.abs(dist - o.distLast) > this.s.ballDiameter + 0.05) this._close();
-      else if (gap > Math.max(0.08, 2.2 * r.stepRad * dist) && Math.abs(dist - o.distLast) < 0.02) this._close();
-    }
-    if (!r.open) r.open = { az: [], dist: [], t: [], inten: 0, azLast: az, distLast: dist, edge: 0 };
+    // Neighbouring foreground beams belong together while their ranges agree within a
+    // ball diameter. (How far apart in angle they may be is maxGap, checked above.)
+    if (r.open && Math.abs(dist - r.open.distLast) > this.s.ballDiameter) this._close();
+    if (!r.open) r.open = { az: [], dist: [], t: [], inten: 0, azLast: az, distLast: dist, maxGap: 0, edge: 0 };
     const c = r.open;
     c.az.push(az); c.dist.push(dist); c.t.push(t); c.inten += intensity;
     c.azLast = az; c.distLast = dist;
+    // One missing beam is tolerated; close to the sensor, where beams are millimetres
+    // apart, up to 8 cm of missing surface.
+    c.maxGap = Math.max(2.5 * r.step, 0.08 / dist / DEG * 100);
     if (bg.edge[b]) c.edge = 1;
     return 1;
   }
 
-  // Candidates finished since the last call (the list is reused).
+  // Number of finished candidates waiting in drain().
+  get waiting() { return this._out.length; }
+
+  // Drop a revolution that was started but will not be finished (the caller changed mode).
+  abortRevolution() { this._rev = null; this._out.length = 0; }
+
+  // Candidates finished since the last call.
   drain() {
     const list = this._out.slice();
     this._out.length = 0;
@@ -453,13 +466,12 @@ class Detector {
     if (!this.bg || !this.bg.ready) return out;
     out.ready = true;
     this.startRevolution(scan.step);
-    this._rev.whole = true;
-    for (let i = 0; i < scan.n; i++) out.fg[i] = this.point(scan.az[i], scan.dist[i], scan.intensity[i], scan.time[i]);
-    const candidates = this._out.slice();
     const rev = this._rev;
+    rev.whole = true;
+    rev.complete = scan.complete === true;
+    for (let i = 0; i < scan.n; i++) out.fg[i] = this.point(scan.az[i], scan.dist[i], scan.intensity[i], scan.time[i]);
     const end = this.endRevolution();
-    for (const c of this._out) if (candidates.indexOf(c) < 0) candidates.push(c);
-    this._out.length = 0;
+    const candidates = this.drain();
     out.fgCount = rev.fg;
     out.clusters = rev.clusters;
     out.disturbed = end.disturbed;
@@ -508,12 +520,17 @@ class Detector {
   // Geometry of a run of foreground points.
   shape(o, stepRad) {
     const n = o.az.length;
-    const radius = this.radius === null ? this.s.ballDiameter / 2 : this.radius;
+    // 'auto' is for a hand or fist of unknown size: half its width, 2 to 6 cm.
+    const auto = this.radius === 'auto';
+    let radius = auto ? 0.06 : this.radius === null ? this.s.ballDiameter / 2 : this.radius;
     let near = Infinity;
     for (let i = 0; i < n; i++) if (o.dist[i] < near) near = o.dist[i];
     // The surface facing the sensor: points within 1.2 radii of the nearest one.
     const depth = 1.2 * Math.max(radius, 0.03);
     let a0 = Infinity, a1 = -Infinity, core = 0, t0 = Infinity, t1 = -Infinity;
+    // Size is judged on the whole run, position on the near surface only: an arm seen at a
+    // slant has a ball-sized near end, but it is not a ball.
+    const extent = (o.az[n - 1] - o.az[0]) / 100 * DEG * near;
     for (let i = 0; i < n; i++) {
       if (o.t[i] < t0) t0 = o.t[i];
       if (o.t[i] > t1) t1 = o.t[i];
@@ -524,6 +541,7 @@ class Detector {
     }
     const span = (a1 - a0) / 100 * DEG * near;
     const width = span + stepRad * near;
+    if (auto) radius = Math.min(0.06, Math.max(0.02, width / 2));
     // One or two beams rarely hit the ball's nearest point, so push a little less.
     const push = core >= 3 ? radius : 0.7 * radius;
     const bearing = (a0 + a1) / 2;
@@ -536,7 +554,7 @@ class Detector {
       n, core, range: near,
       x: rc * Math.sin(a), y: rc * Math.cos(a),          // estimated centre, sensor frame
       sx: near * Math.sin(a), sy: near * Math.cos(a),    // the surface point itself
-      span, width,
+      span, width, extent,
       intensity: o.inten / n,
       edge: o.edge === 1,
       kind: null,
@@ -553,7 +571,7 @@ class Detector {
     if (c.X < -s.edgeLeft || c.X > tf.W + s.edgeRight || c.Y < -s.edgeTop || c.Y > tf.H + 0.03) { c.kind = 'outside'; return; }
     const D = s.ballDiameter;
     const spacing = stepRad * c.range;
-    if (c.span > 2.2 * D) c.kind = 'wide';
+    if (c.extent > 2.2 * D) c.kind = 'wide';
     else if (c.Y > tf.H - s.bottomStrip) c.kind = 'strip';
     else {
       // Close to the sensor many beams fit on a ball, so demand a good share of them:
@@ -575,24 +593,22 @@ class Detector {
     for (const p of this.bg.patches) {
       if (b < p.b0 || b > p.b1) continue;
       p.seen = true;
-      if (dist < p.range + reach) p.present = true;
+      if (dist > 0 && dist < p.range + reach) p.present = true;
     }
   }
 
   _patchCheck(r) {
-    const bg = this.bg;
-    if (!bg.patches.length) return;
-    const now = r.clusters.length ? r.clusters[r.clusters.length - 1].tLast : this._lastT || 0;
-    this._lastT = now;
+    const bg = this.bg, t = this._t || 0;
     for (let i = bg.patches.length - 1; i >= 0; i--) {
       const p = bg.patches[i];
-      if (p.present) { p.clearSince = -1; continue; }
-      if (p.clearSince < 0) p.clearSince = p.clock = (p.clock || 0);
-      p.clearScans = (p.clearScans || 0) + 1;
-      // About 2 seconds of scans without the object.
-      if (p.clearScans * (this.s.scanPeriod || 0.032) >= 2) bg._unpatch(i);
+      // A whole scan holds only returns: no point in the wedge means nothing is there.
+      // While streaming, every direction is pushed, so "not seen" means lost packets.
+      const looked = p.seen || (r.whole && r.complete);
+      if (p.present) p.clearSince = -1;
+      else if (!looked) continue;
+      else if (p.clearSince < 0) p.clearSince = t;
+      else if (t - p.clearSince >= 2) bg._unpatch(i);
     }
-    for (const p of bg.patches) if (p.present) p.clearScans = 0;
   }
 
   // How much of the wall rectangle the sensor can watch: a grid of wall points, each
@@ -658,13 +674,28 @@ class HitMerger {
       const window = obstruction ? s.clearTime : s.mergeWindow;
       if (Math.abs(c.t - tr.lastT) > window) continue;
       const gate = obstruction ? tr.width / 2 + (tr.strip ? Math.min(0.15, s.maskMargin) : s.maskMargin) : s.mergeGate;
-      const d = Math.hypot(c.X - tr.X, c.Y - tr.Y);
+      let d = Math.hypot(c.X - tr.X, c.Y - tr.Y);
+      if (obstruction) {
+        // Where the object should be by now if it keeps moving as it did (a ball sliding
+        // down the wall gains 30 cm per scan within a second).
+        const dt = Math.max(0, c.t - tr.lastT);
+        d = Math.min(d, Math.hypot(c.X - tr.X - tr.vx * dt, c.Y - tr.Y - tr.vy * dt));
+      }
       if (d <= gate && d < bestD) { best = tr; bestD = d; }
     }
 
     if (best) {
       const tr = best;
       const sameScan = c.sensor === tr.lastSensor && Math.abs(c.t - tr.lastT) < 0.012;
+      // An obstruction masks more than itself. Only a sighting on the object moves it or
+      // keeps it alive; a ball landing beside it is dropped without dragging the mask along.
+      if (tr.state === 'obstruction' && bestD > tr.width / 2 + 0.10) { this.counters.masked++; return events; }
+      const dt = c.t - tr.lastT;
+      if (dt > 0.005) {
+        const k = tr.sightings > 1 ? 0.5 : 1;             // smooth after the first step
+        tr.vx += k * ((c.X - tr.X) / dt - tr.vx);
+        tr.vy += k * ((c.Y - tr.Y) / dt - tr.vy);
+      }
       tr.X = c.X; tr.Y = c.Y; tr.u = c.u; tr.v = c.v;
       if (c.t > tr.lastT) tr.lastT = c.t;
       tr.lastSensor = c.sensor;
@@ -690,7 +721,7 @@ class HitMerger {
     if (c.kind === 'small') { this.counters.small++; return events; }
     const tr = {
       id: this.nextId++, state: 'new', kind: c.kind,
-      X: c.X, Y: c.Y, u: c.u, v: c.v, firstT: c.t, lastT: c.t, lastSensor: c.sensor,
+      X: c.X, Y: c.Y, u: c.u, v: c.v, vx: 0, vy: 0, firstT: c.t, lastT: c.t, lastSensor: c.sensor,
       sightings: 1, width: c.width, fired: false, pending: false,
       strip: c.kind === 'strip',
       restX: c.X, restY: c.Y, restSince: c.t, absorbed: false,

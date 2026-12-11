@@ -33,7 +33,7 @@ Start the wall browser with `start.bat` (kiosk mode, sound allowed, its own prof
 
 The server prints the phone addresses when it starts. Phones must be on the same Wi-Fi as the wall PC. The sensor page and the set-up page exist only when the server runs with `--lidar` or `--replay`.
 
-The remote can start a game, move to the next player, end a game, preview both prize reveals, change settings, upload prize images and send test throws. Uploaded prize images are stored in `uploads/`. With the sensor on, it also shows whether the sensor is working.
+The remote can start a game, move to the next player, end a game, preview both prize reveals, change settings, upload prize images and send test throws. Uploaded prize images are stored in `uploads/`, and the settings changed from the remote in `uploads/game-settings.json`, so a wall browser that forgets its storage when it closes (Edge in kiosk mode) gets them back when it starts. The day's game statistics are still kept only in the wall browser. With the sensor on, it also shows whether the sensor is working.
 
 ## The ball sensor
 

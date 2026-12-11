@@ -429,7 +429,7 @@ class Bridge extends EventEmitter {
     sock.on('error', (err) => {
       // Port taken (PavoView still open?) or the bind address is not on this PC yet: say so
       // in the status and keep trying.
-      this.sourceState = { state: 'error', error: (err.code || 'ERROR') + ': ' + err.message };
+      this.sourceState = { state: 'error', error: (err.code || 'ERROR') + ': ' + err.message, code: err.code || null };
       this.emit('source-error', err);
       try { sock.close(); } catch (e) { /* not open */ }
       if (this._sock === sock) this._sock = null;
@@ -1329,6 +1329,26 @@ class Bridge extends EventEmitter {
     }
   }
 
+  // The sensor's network port could not be opened because another program has it.
+  _portTaken() {
+    return this.source.type === 'udp' && this.sourceState.state === 'error' && this.sourceState.code === 'EADDRINUSE';
+  }
+
+  // Why the sensor input does not work, as a sentence that names the cause.
+  _sourceText() {
+    const e = this.sourceState, src = this.source;
+    if (src.type !== 'udp') return 'Sensor input: ' + e.error;
+    const again = ' The server tries again every 3 seconds and carries on by itself.';
+    if (e.code === 'EADDRINUSE') {
+      return 'Another program on this PC is using the sensor\'s network port (UDP ' + src.port + '), so the game server cannot hear the sensor. ' +
+        'Close PavoView and any Python sensor tool. If the game server was started twice, close the extra server window.' + again;
+    }
+    if (e.code === 'EADDRNOTAVAIL') {
+      return 'The address ' + src.address + ', given after --lidar, does not belong to this PC: give the PC\'s sensor network port that address, or start the server with --lidar alone.' + again;
+    }
+    return 'The sensor\'s network port (UDP ' + src.port + ') could not be opened: ' + e.error + '.' + again;
+  }
+
   // What the wall and the phone show during calibration (topic lidar.cal).
   calState() {
     const ses = this.session;
@@ -1336,7 +1356,9 @@ class Bridge extends EventEmitter {
     if (!ses) {
       // A background capture on its own also needs the wall to say "step away".
       const capture = cap ? { phase: cap.phase, countdown: r1(Math.max(0, (cap.phase === 'delay' ? cap.delay : cap.seconds) - (this.clock - cap.at))) } : null;
-      return { active: false, last: this.lastCal, capture };
+      // How the last empty-wall measurement on its own went, so the wall can say so.
+      const lb = this.lastBackground;
+      return { active: false, last: this.lastCal, capture, background: lb ? { at: lb.at, ok: lb.ok } : null };
     }
     let countdown = null;
     if (cap) countdown = r1(Math.max(0, (cap.phase === 'delay' ? cap.delay : cap.seconds) - (this.clock - cap.at)));
@@ -1689,7 +1711,7 @@ class Bridge extends EventEmitter {
       if (!this.sensors.has(id)) warn('sensor-missing', 'The calibrated sensor ' + id + ' has not sent anything since the server started.', id);
     }
     if (this.stray > 200 && !this.sensors.size) warn('unknown-packets', 'Data is arriving on the sensor port but it is not in the PAVO packet format.');
-    if (this.sourceState.state === 'error') warn('source', 'Sensor input: ' + this.sourceState.error);
+    if (this.sourceState.state === 'error') warn('source', this._sourceText());
     if (this.lastError) warn(this.faults ? 'internal' : 'disk', this.lastError);
     for (const text of this.fileProblems) warn('file', text);
     if (this.settingsMigrated.length) warn('settings-migrated', 'The settings file came from an older version of this program: ' + this.settingsMigrated.join(', ') + ' went back to today\'s defaults. Check the wall size settings.');
@@ -1732,12 +1754,12 @@ class Bridge extends EventEmitter {
       enabled: true,
       mode: this.mode,
       wallPage: this.wallPage,
-      source: { type: this.source.type, port: this.source.port || null, address: this.source.address || null, file: this.source.file || null, state: this.sourceState.state, error: this.sourceState.error },
+      source: { type: this.source.type, port: this.source.port || null, address: this.source.address || null, file: this.source.file || null, state: this.sourceState.state, error: this.sourceState.error, code: this.sourceState.code || null },
       calibrated: Object.keys(this.calibration.sensors).length > 0,
       detecting: this._detecting() && [...this.sensors.values()].some((s) => this._ready(s) && this._online(s)),
       sensors,
       noData,
-      hints: noData ? NO_DATA_HINTS : [],
+      hints: noData && !this._portTaken() ? NO_DATA_HINTS : [],
       capture: cap ? { phase: cap.phase, remaining: r1(Math.max(0, (cap.phase === 'delay' ? cap.delay : cap.seconds) - (now - cap.at))) } : null,
       hits: { total: this.hits.total, last: this.hits.last },
       latency: lat.length ? { lastMs: this.latency[this.latency.length - 1], medianMs: lat[lat.length >> 1], p95Ms: lat[Math.min(lat.length - 1, Math.floor(lat.length * 0.95))], n: lat.length } : null,

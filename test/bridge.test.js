@@ -199,7 +199,7 @@ test('a new bridge is idle, uncalibrated, and says so', () => {
   assert.equal(s.calibrated, false);
   assert.equal(s.detecting, false);
   assert.deepEqual(s.sensors, []);
-  assert.deepEqual(b.calState(), { active: false, last: null, capture: null });
+  assert.deepEqual(b.calState(), { active: false, last: null, capture: null, background: null });
   assert.equal(b.command({ cmd: 'calibrate' }).error, 'no-sensor-data');
   assert.equal(b.command({ cmd: 'verify', on: true }).error, 'not-calibrated');
   assert.equal(b.command({ cmd: 'quiet', seconds: 10 }).error, 'not-calibrated');

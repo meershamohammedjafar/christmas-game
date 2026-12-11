@@ -279,6 +279,9 @@ Everything can be done on the wall PC with its keyboard.
   `http://localhost:8080/sensor`. That is an Edge of its own beside the kiosk window; switch
   between the two with Alt+Tab. Open only `/sensor` and `/remote` there, never the game a
   second time.
+- **When the sensor cannot count balls** (offline, not set up yet, or the picture is not the
+  size it was calibrated at), the game says so in one small line in its bottom left corner.
+  Press Ctrl+Alt+S: the menu on the wall says why and what to do.
 - **Games.** Start with Space on the game itself (N next player, E end, O panel). The remote
   (`http://localhost:8080/remote`) is for settings and prize images; a game started from it
   while the game is behind another window runs unseen, and the remote says so.
@@ -333,8 +336,8 @@ The steps:
    1 cm on average, 2 cm at the worst place.
 4. **Check by touch.** The wall shows a gold mark under whatever reaches the beam. Hold the
    tube on the wall in all four corners, the middle and just above the sensor: the mark must
-   sit under it everywhere. A 9 cm ball held on the wall shows **no mark**; that is as it
-   should be.
+   sit under it everywhere. A 9 cm ball held on the wall shows **no mark** of its own (a mark
+   a few centimetres beside it is the hand that holds it); that is as it should be.
    To measure the beam distance: bring a ball slowly towards the wall and stop when a mark
    first appears; the gap between ball and wall is the beam distance at that spot. Do it
    near the sensor and at both top corners. They should agree within about 2 cm.
@@ -371,6 +374,7 @@ set to start by a throw at the start star, a hand on that star starts one.
 | What you see | What to do |
 | --- | --- |
 | "Ball sensor: offline" on the remote, "Sensor offline" on the sensor page | In this order: power and both ends of the cable; the firewall block rules (the two lines above); another program on port 2368 (PavoView, Python tools); the PC's sensor port has the address the sensor sends to (192.168.10.67 here); switch the sensor off and on. The sensor page lists the same points. |
+| "Sensor offline: its network port is taken" on the sensor page; "Another program on this PC is using the sensor's network port" on the wall and in the server window | PavoView or a Python sensor tool is still open, or the server was started twice. Close the other program; the server tries again every 3 seconds and carries on by itself. |
 | "Sweeps" below about 28 a second | The sensor's speed was changed. Set it back to 30 with PavoView, close PavoView, measure the empty wall again. |
 | A target is not taken during the set-up | Read the hint on the wall: it says what the sensor sees there. Most often the tube is too thin or its thickness is entered wrong, a hand or a leg is in the beam, or something lies at the foot of the wall. |
 | The set-up will not start: "does not reach the sensor beam" or "too thin" | The game ball is not at least 1.5 cm wider than the beam distance, or the tube is under 6 cm. Hold a thicker tube or a bottle end-on, and set it under "What you hold on the targets" (key T on the wall). |
@@ -387,6 +391,7 @@ set to start by a throw at the start star, a hand on that star starts one.
 | "The game is open 2 times on the wall PC" | Close the extra tab or window: every copy plays and counts on its own. |
 | A button or key does nothing: "No answer from the game server" | The server window was closed, or more than six pages of the game are open in one browser: close the extra tabs. |
 | The wall does not switch to the set-up page | The game is not open on the wall PC, or it is in a background tab: the sensor page shows which under "Wall screen". |
+| The wall's menu says "Calibrate again" in red | The picture is not the size it had when the sensor was calibrated (the sensor page shows the same as a red banner). The line under it says whether to press F11 or to do the set-up again. |
 | "... could not be saved on the wall PC" | Windows refused to replace the file for a moment (a virus scanner). Change the setting or accept the result again. Whatever was written last is picked up at the next start, and the sensor page says so. |
 | The server window says "NO RECORDING: file not found" | The path after `--replay` is wrong. start.bat changes into its own folder first: give the full path. |
 | No win music | The wall browser was started without the sound option. Close it (Alt+F4) and start it again with `start.bat`. |

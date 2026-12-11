@@ -346,6 +346,9 @@ function onCal(was) {
 }
 
 const bgReady = () => st.sensors.some((s) => s.background.ready);
+// The sensor's network port cannot be opened (another program holds it, as a rule): the
+// server says why itself, in a sentence.
+const portTaken = () => !!(st && st.source && st.source.state === 'error' && st.source.type === 'udp' && st.warnings.some((w) => w.code === 'source'));
 const calFit = () => { const s = st.sensors.find((x) => x.fit); return s ? s.fit : null; };
 
 // The step that is running right now, or 0.
@@ -580,7 +583,7 @@ function stepBody(n, run, next) {
       return `<p class="lead">Hold ${thing} on the wall and look at the wall</p>
         <p>A gold mark must sit right under ${withTube ? 'the end of the tube, held end-on and square as on the targets' : 'the ball'}. Try the four corners, the middle, and low down near the sensor.</p>
         <ul class="tips">
-          ${pr.ballReaches === false ? `<li>The game balls end short of the sensor's beam (${Math.round(pr.planeOffset * 100)} cm from the wall), so a ball held on the wall shows no mark. That is as it should be: balls are seen in flight.</li>` : ''}
+          ${pr.ballReaches === false ? `<li>The game balls end short of the sensor's beam (${Math.round(pr.planeOffset * 100)} cm from the wall), so a ball held on the wall shows no mark of its own. A mark a few centimetres beside it comes from the hand that holds it. That is as it should be: balls are seen in flight.</li>` : ''}
           <li>Not with a bare hand: a hand is seen at the wrist, so the mark sits below it.</li>
           <li>To measure how far the sensor's beam is from the wall: bring a ball slowly towards the wall and stop when a mark first appears. The gap between the ball and the wall is that distance. Do it near the sensor and at both top corners; the three should agree within about 2 cm.</li>
           <li>The small blue arrow on the wall's edge shows where the calibration thinks the sensor is. It must point at the real sensor.</li>
@@ -691,6 +694,7 @@ function renderHealth() {
     text = ON_WALL_PC ? 'This page is not getting anything from the game server on this PC. Check that its window ("Christmas Star Challenge server") is still open.'
       : 'This page is not getting anything from the game server. Check that your phone is on the venue Wi-Fi and that the server window is open on the wall PC.';
   }
+  else if (st.noData && portTaken()) { tone = 'bad'; head = st.source.code === 'EADDRINUSE' ? 'Sensor offline: its network port is taken' : 'Sensor offline: its network port cannot be opened'; text = st.warnings.find((w) => w.code === 'source').text; }
   else if (st.noData) { tone = 'bad'; head = 'Sensor offline'; text = 'The wall PC is not getting anything from the sensor. Balls are not detected.'; }
   else if (cal.active || cal.capture) { tone = 'info'; head = 'Set-up in progress'; text = 'The game gets no hits until the set-up is finished.'; }
   else if (!st.calibrated) { tone = 'warn'; head = 'Not calibrated yet'; text = 'Balls are not detected until the steps below are done.'; }
@@ -747,11 +751,11 @@ function renderHealth() {
   }
 
   // Remarks from the server. The ones that this page already says in its own words are left out.
-  const skip = { 'no-data': 1, 'not-calibrated': 1, 'layout-changed': 1, 'probe-cannot-reach': st.calibrated ? 0 : 1, 'probe-too-thin': st.calibrated ? 0 : 1 };
+  const skip = { 'no-data': 1, 'not-calibrated': 1, 'layout-changed': 1, source: portTaken() ? 1 : 0, 'probe-cannot-reach': st.calibrated ? 0 : 1, 'probe-too-thin': st.calibrated ? 0 : 1 };
   const notes = st.warnings.filter((w) => !skip[w.code]);
   $('#notes').hidden = !notes.length;
   put('#notes', notes.map((w) => `<li>${esc(plainWarning(w))}</li>`).join(''));
-  $('#todoBox').hidden = !st.noData;
+  $('#todoBox').hidden = !st.noData || portTaken();     // the cause is known then: no list of things to check
   put('#todo', ['Is the sensor powered (its motor hums) and its network cable plugged in at both ends?'].concat(st.hints || []).map((h) => `<li>${esc(h)}</li>`).join(''));
 }
 

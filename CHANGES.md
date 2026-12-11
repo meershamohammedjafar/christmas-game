@@ -54,6 +54,9 @@ again in full screen. The page now says exactly that.
   was taken by mistake and does not move for ten seconds is dropped and ignored.
 - The touch check tells you to hold the tube, and says that a 9 cm ball held on the wall
   shows no mark.
+- Key 1 on the wall (the empty wall alone) ends with "Empty wall measured", or says that it
+  did not work. The throw test on the wall says what share to expect from balls that end
+  short of the beam. A key held down acts once.
 
 ## The result of a set-up
 
@@ -65,6 +68,8 @@ again in full screen. The page now says exactly that.
   result says how many centimetres too high, low, left or right the hits will land.
 - The remark on a wrong wall width names the likely causes (the size of what you hold, a
   picture that does not fill the wall) instead of only "enter it in the settings".
+- On the wall, a result with a remark is laid out between the rows of targets. Before, a
+  remark of three lines was printed across the numbers of the upper row.
 
 ## The picture on the wall
 
@@ -79,6 +84,9 @@ again in full screen. The page now says exactly that.
   in a normal window from a wall browser that has left full screen.
 - Zooming a page (Ctrl and +) no longer raises that banner: sizes are compared as they are
   on the wall.
+- The wall's own set-up menu (Ctrl+Alt+S) says the same in red, "Calibrate again", with what
+  to do. On a PC whose only screen is the wall, the banner on the sensor page may never be
+  seen.
 - The sensor page knows whether the game is open on the wall PC, open twice, or in a
   background tab.
 - With the sensor on, the game's own "Full screen" button and the F key are switched off
@@ -110,6 +118,10 @@ again in full screen. The page now says exactly that.
 - After a slider, a tick box or a list in the panel was used, Escape, O, Space and N work
   again.
 - The mouse pointer leaves the picture after three seconds without movement.
+- With the sensor on, the line "Demo: click or tap a star" no longer shows on the wall. Its
+  corner now holds one line when balls cannot count: "Ball sensor offline", "not set up
+  yet", or that the picture is not the size it was calibrated at, each with "Ctrl+Alt+S".
+  The corner is empty when the sensor works.
 - The game asks the browser to keep the display on. (Set the Windows power settings as well:
   FIRST-TEST.md, 1.7.)
 - A game started from the remote while the game is behind another tab or window: the remote
@@ -129,6 +141,9 @@ again in full screen. The page now says exactly that.
   run on Windows.
 - A save that Windows refuses for a moment is tried again; if it still fails the button says
   so, and the newest data is picked up at the next start.
+- When another program holds the sensor's network port (PavoView left open), the sensor
+  page and the wall say so in a sentence, instead of "Sensor input: EADDRINUSE" and a list
+  of other things to check.
 - The server window says when the recording after `--replay` does not exist, and when a
   sensor option was given without `--lidar`.
 - Recording files are named after the PC's own date and time (they were in world time).

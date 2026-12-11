@@ -487,6 +487,10 @@ if(SERVER&&!isRemote){ // ball sensor (venue server only). The wall has no keybo
     else if(!want&&setup){setup.remove();setup=null;try{window.focus()}catch(e){}}});
   // the server compares the size the game is drawn at with the size the wall was calibrated at, and warns the technician when they differ
   bus.on('lidar',()=>{if(!sensor){sensor=true;size();addEventListener('resize',size);document.addEventListener('visibilitychange',size)}});bus.on('_open',()=>{if(sensor)size()});
+  // The operator at the wall may have no other screen: the corner line (the demo hint without a sensor) says when balls cannot count, and stays away otherwise.
+  bus.on('lidar',d=>{if(!d||!d.enabled)return;const h=$('#hint');
+    const t=d.noData?'Ball sensor offline: balls are not seen. Ctrl+Alt+S shows why.':!d.calibrated?'Ball sensor not set up yet: press Ctrl+Alt+S.':d.wall&&d.wall.changed?'Ball sensor: the picture is not the size it was calibrated at, so hits land beside the ball. Press Ctrl+Alt+S.':'';
+    if(h.dataset.note!==t){h.dataset.note=t;if(t)h.textContent=t;h.style.color='#ffd9a0';h.style.display=t?'':'none'}});
   // for the keyboard: is the set-up page up (then every key belongs to it), and the way to open it without a phone
   window.cscSetup=()=>setup;window.cscSetupOpen=()=>post({cmd:'nav',to:'calibrate'})}
 try{bus.bc=new BroadcastChannel('csc-demo');bus.bc.onmessage=e=>{const m=e.data;if(m&&typeof m.t==='string')bus.fire(m.t,m.d)}}catch(e){}
@@ -1118,7 +1122,7 @@ function applyCfg(c,fromRemote){
   for(const [k] of PK)if(cfg[k]!==prev[k]&&fromRemote&&prizeLocal[k]){try{URL.revokeObjectURL(prizeLocal[k])}catch(e){}prizeLocal[k]=''}
   if(cfg.size!==prev.size){layout();buildStarSprites()}
   $('#bSound').textContent=cfg.sound?'Sound on':'Sound off';if(!cfg.sound)MUSIC.stop();
-  $('#opbar').style.display=cfg.opbtn?'':'none';$('#hint').style.display=cfg.opbtn?'':'none';
+  $('#opbar').style.display=cfg.opbtn?'':'none';$('#hint').style.display=window.CSC_LIDAR?($('#hint').dataset.note?'':'none'):cfg.opbtn?'':'none';
   if(G.state==='idle'){idleText();G.attract=cfg.start==='throw'?(G.attract||mkAttract()):null}
   if(G.state==='reveal')$('#prizeName').textContent=cfg.prize||DEF.prize;
   if(G.state==='reveal2')$('#prizeName').textContent=cfg.prize2||DEF.prize2;

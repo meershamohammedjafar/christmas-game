@@ -48,8 +48,9 @@ opens the wall browser again if that was closed, and does nothing while the game
 
 **A phone is not needed.** The office Wi-Fi keeps the phone away from the PC (that is the
 Wi-Fi, not the firewall). Either work on the wall PC as described below, or switch on the
-phone's hotspot and join the PC's Wi-Fi to it; the server window then prints the addresses
-to open on the phone (`/remote` and `/sensor`).
+phone's hotspot and join the PC's Wi-Fi to it. The server window lists the addresses to open
+on the phone (`/remote` and `/sensor`) when it starts: close it and double-click start.bat
+again after joining the hotspot.
 
 **The picture must fill the wall.** Use the full-screen window that start.bat opens. If the
 game ever runs in a normal Edge window, press **F11** in it. In a window with tabs and an
@@ -110,8 +111,8 @@ Then, from the menu:
    to 5.00 m. A digit takes that target again. A red result needs **A** twice; read its
    remark first.
 4. **Touch check** (starts by itself). Hold the tube on the wall: a gold mark must sit under
-   it, in the corners too. The 9 cm ball shows no mark when held on the wall; that is right.
-   **Enter** goes on.
+   it, in the corners too. A 9 cm ball held on the wall shows no mark, or one a few cm off
+   from the hand behind it; that is right. **Enter** goes on.
 5. **Throw test.** Throw 20 balls or more, soft and hard, centre and corners. The wall
    counts the ones it saw and marks where. Type the number thrown and Enter for the
    percentage. **Q** goes on.
@@ -120,6 +121,8 @@ Then, from the menu:
 
 Start games with **Space** on the game (N next player, E end, O operator panel, M sound).
 Settings made in the operator panel are kept by the server and come back after a restart.
+Before guests arrive, switch off "Show operator buttons on the screen" in that panel: the
+row of buttons leaves the picture, the keys go on working.
 
 ## 5. The sensor page and the remote on the same PC
 
@@ -144,15 +147,16 @@ throws is the only way to tune the detector for your wall.
 
 | What you see | What to do |
 | --- | --- |
+| A line in the bottom left corner of the game that starts "Ball sensor" (offline, not set up yet, the picture is not the size it was calibrated at) | Balls are not counted, or land beside the stars. Press Ctrl+Alt+S: the wall says why and what to do. When all is well the corner is empty. |
 | Sensor page says offline, 0 sweeps | PavoView or Python still open; the firewall block rules (the two lines in 1.6); adapter address is not 192.168.10.67; cable. |
 | Server window says "Port 8080 is already in use" | Another program uses port 8080, or a server of an older build is still running. Close it, start again. (The window closes by itself after 30 seconds.) |
-| Sensor page lists "Sensor input: EADDRINUSE" | PavoView or a Python sensor tool holds the sensor port. Close it; the server keeps trying. |
+| "Sensor offline: its network port is taken" (sensor page), "Another program on this PC is using the sensor's network port" (wall, server window) | PavoView or a Python sensor tool holds the sensor port. Close it; the server keeps trying and carries on by itself. |
 | Phone cannot open the pages | The Wi-Fi keeps devices apart. Use the phone's hotspot for the PC, or work on the PC (sections 4 and 5). |
-| Ctrl+Alt+S does nothing | Click once on the game so that it has the keyboard. The server must run with the sensor (start.bat without "nosensor"). The operator panel (key O) has a button "Ball sensor set-up" as well. |
+| Ctrl+Alt+S does nothing | Click once on the game so that it has the keyboard. The server must run with the sensor (start.bat without "nosensor"). If the game page was already open before this build was unzipped, it is still the old page: press F5 on it, or close the browser and use start.bat. The operator panel (key O) has a button "Ball sensor set-up" as well. |
 | The set-up will not start: "does not reach the sensor beam" | That is the 9 cm ball against the 11 cm beam. Press T until the wall says "you hold a tube or bottle", set its thickness with + and -, then 2. |
 | A target will not fill its ring | Read the line on the wall. Too thin: a thicker tube. Wrong size: correct the thickness. Too wide: a hand or arm is in the beam, hold the tube at its far end. Something at the foot of the wall: clear the floor. |
 | "The picture does not fill this window" | F11, or close the browser and use start.bat. |
-| Hits land beside the ball | Red banner "picture changed size" on the sensor page: it says which window size was the full-screen one and what to do. No banner: the tube was not square, or its thickness is entered wrong: do the set-up again. |
+| Hits land beside the ball | Press Ctrl+Alt+S. A red "Calibrate again" on the wall (the sensor page shows a red banner "picture changed size") means the picture is not the size it had when the sensor was calibrated; the line under it says what to do. Neither of them: the tube was not square, or its thickness is entered wrong: do the set-up again. |
 | Throws are missed | With 9 cm balls that is expected for about a third of ordinary throws (section 3). Note the percentage and how hard the throws were, and record 2 minutes. |
 | Throws are missed in one part of the wall | A ball is lying by the sensor: the pages say "Something close to the sensor hides part of the wall". |
 | "The game is open 2 times" | Close the extra tab or window. |

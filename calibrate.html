@@ -58,6 +58,9 @@ body.pointer{cursor:default}
 #panel[data-size=s] #sub{font-size:30px;margin-top:6px}
 #panel[data-size=s] #sub .dim{font-size:27px}
 #panel[data-size=s][data-shape=narrow]{max-width:700px}
+/* a result with a remark: wider and with smaller words, so that it still fits between two rows of targets */
+#panel[data-size=s][data-shape=xwide]{max-width:1780px}
+#panel[data-size=s] #sub .remark{font-size:25px;line-height:1.3}
 /* strip: a slim bar along the top edge during the touch check and the throw test, so nearly
    the whole wall stays free for the marks (which are drawn on top of it) */
 #panel[data-size=strip]{width:2000px;max-width:none;min-width:0;border-radius:0;border-width:0 0 2px;padding:10px 46px 12px;background:rgba(4,8,26,.7);text-align:left}
@@ -138,7 +141,7 @@ function cmd(body) {
 // runs at: a calibration made in a different window size puts every hit in the wrong place.
 function reportSize() { if (!STAY) cmd({ cmd: 'viewport', page: 'calibrate', w: innerWidth, h: innerHeight, dpr: window.devicePixelRatio || 1 }); }
 let rz = 0;
-addEventListener('resize', () => { fit(); clearTimeout(rz); rz = setTimeout(() => { reportSize(); render(); }, 200); });
+addEventListener('resize', () => { fit(); if (flash && flash.window) flash = null; clearTimeout(rz); rz = setTimeout(() => { reportSize(); render(); }, 200); });   // the remark about the window is out of date once the window changes
 fit();
 
 /* ---------- what the server has told us ---------- */
@@ -367,6 +370,7 @@ async function setProbe(set) { const r = await run({ cmd: 'settings', set }); if
 // or when it has the focus, it listens itself.
 function onKey(e) {
   if (STAY || e.ctrlKey || e.altKey || e.metaKey || !st || !cal) return;
+  if (e.repeat && !/^[-+=_]$/.test(e.key)) return;     // a key held down acts once (the thickness keys may repeat)
   const name = screenName(), k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   const game = () => run({ cmd: 'game' });
   let did = true;
@@ -410,7 +414,7 @@ function onKey(e) {
       const again = performance.now() - windowAsked < 6000;
       run({ cmd: 'calibrate', preset: presetNow(), background: true, anyWindow: again }).then((r) => {
         windowAsked = r.error === 'wall-not-full-screen' ? performance.now() : -1e9;
-        if (r.error === 'wall-not-full-screen') say(r.text + ' (To calibrate in this window all the same, press 2 again now.)', 6);
+        if (r.error === 'wall-not-full-screen') { say(r.text + ' (To calibrate in this window all the same, press 2 again now.)', 6); flash.window = true; }
       });
     } else if (k === 'p') { const keys = Object.keys(presets); kPreset = keys[(keys.indexOf(presetNow()) + 1) % (keys.length || 1)] || kPreset; }
     else if (k === 't') {
@@ -442,6 +446,10 @@ function view(name) {
     if (noProbe) out.push(`<span class="warn">${esc(noProbe.text.replace(/ In Settings choose.*$/, '').replace(/ and enter its thickness in Settings\.$/, '.'))} Key T chooses what you hold; + and - set the thickness.</span>`);
     else if (st.probe && st.probe.ballReaches === false && tube) out.push(`<span class="dim">The ${Math.round(st.probe.ballDiameter * 1000) / 10} cm balls do not reach the sensor beam, so the set-up and the touch check are done with the tube, held end-on.</span>`);
     if (st.hidden) out.push('<span class="warn">Something close to the sensor hides part of the wall from it: look for a ball at the foot of the wall.</span>');
+    // Something lay in the sensor's view while the empty wall was measured: on one screen
+    // the wall is the only place to say so.
+    const inWay = warning('background-hides');
+    if (inWay) out.push(`<span class="warn">${esc(inWay.text.replace(' (step 1)', ''))} Key 1.</span>`);
     return out;
   };
   if (name === 'wait') { v.title = 'Connecting to the sensor'; }
@@ -450,7 +458,10 @@ function view(name) {
     v.sub.push('Check that the server window is still open on the wall PC.');
   } else if (name === 'offline') {
     v.tone = 'bad'; v.kicker = 'Ball sensor'; v.title = 'Sensor offline';
-    v.sub.push('No data is coming from the ball sensor.', 'Check its power and its network cable. The sensor page lists what else to check.');
+    // When the server knows the cause (another program holds the sensor's port), say that.
+    const port = st.source && st.source.state === 'error' && warning('source');
+    if (port) v.sub.push(`<span class="warn">${esc(port.text)}</span>`);
+    else v.sub.push('No data is coming from the ball sensor.', 'Check its power and its network cable. The sensor page lists what else to check.');
     if (cal.active) v.sub.push('<span class="dim">The set-up continues when the sensor is back.</span>');
   } else if (name === 'clear' || name === 'background') {
     const left = cal.active ? cal.countdown : cal.capture.countdown;
@@ -491,7 +502,12 @@ function view(name) {
       // One more line only, so the panel fits between the rows of targets: the remark that
       // matters most (red before amber). The sensor page lists everything.
       const remark = redo.length ? null : f.checks.filter((k) => k.level !== 'green').sort((a, b) => (a.level === 'red' ? 0 : 1) - (b.level === 'red' ? 0 : 1))[0];
-      if (remark) v.sub.push(`<span class="${remark.level === 'red' ? 'bad' : 'warn'}">${esc(plainCheck(remark, f))}</span>`);
+      if (remark) {
+        // No step heading then: with it the panel is too tall to fit between the rows of
+        // targets, and the remark would be printed across their numbers.
+        v.kicker = ''; v.wide = true;
+        v.sub.push(`<span class="remark ${remark.level === 'red' ? 'bad' : 'warn'}">${esc(plainCheck(remark, f))}</span>`);
+      }
       const q = f.sensor;                                 // keep off the arrow that shows the sensor
       if (q && isFinite(q.u) && isFinite(q.v)) { const u = Math.max(70, Math.min(SW - 70, q.u)); v.avoid.push(q.v <= 0 ? [u - 70, 0, u + 70, 96, 1] : [u - 70, SH - 96, u + 70, SH, 1]); }
     }
@@ -503,7 +519,7 @@ function view(name) {
     // A ball that ends short of the beam shows no mark when it is held on the wall.
     const short = st.probe && st.probe.ballReaches === false;
     v.title = tube ? 'Hold the tube end-on on the wall' : short ? 'Hold a tube or bottle on the wall' : 'Hold the ball on the wall';
-    v.sub.push(tube || short ? `The gold mark should sit right under it. Try the corners and the middle.${short ? ' The balls end short of the beam: held on the wall they show no mark.' : ''}`
+    v.sub.push(tube || short ? `The gold mark should sit right under it. Try the corners and the middle.${short ? ' The balls end short of the beam: one held on the wall shows no mark, or one a few centimetres off, from the hand behind it.' : ''}`
       : 'The gold mark should sit right under the ball. Try the corners and the middle.');
     if (v.shade) v.sub.push('<span class="warn">Red areas: the sensor cannot see the wall there.</span>');
   } else if (name === 'test') {
@@ -513,7 +529,11 @@ function view(name) {
     v.big = st.test.hits + '<small>' + (st.test.hits === 1 ? 'hit' : 'hits') + '</small>';
     if (st.test.thrown) {
       const tone = st.test.pct >= 95 ? 'ok' : st.test.pct >= 85 ? 'warn' : 'bad';
-      v.sub.push(`<span class="${tone}">${st.test.hits} seen of ${st.test.thrown} thrown: ${st.test.pct}%</span>`);
+      // Balls that end short of the beam are seen in flight only: a low share is then the
+      // ball, not a fault to look for.
+      const p = st.probe, short = p && p.ballReaches === false && st.test.pct < 95;
+      v.sub.push(`<span class="${tone}">${st.test.hits} seen of ${st.test.thrown} thrown: ${st.test.pct}%</span>` +
+        (short ? ` <span class="dim">· ${Math.round(p.ballDiameter * 1000) / 10} cm balls end short of the beam: about two in three ordinary throws is what to expect. Balls of ${Math.round(p.planeOffset / 0.78 * 100)} cm or more are the cure.</span>` : ''));
     } else v.sub.push('Each ball that is seen leaves a mark. Count your throws.');
     if (st.hidden) v.sub.push('<span class="warn">Something close to the sensor hides part of the wall.</span>');
   } else if (name === 'quiet') {
@@ -526,6 +546,7 @@ function view(name) {
     // Nothing is running. Say what was last done and what state the sensor is in.
     const last = cal.last, q = st.quiet.result, fitNow = (st.sensors.find((s) => s.fit) || {}).fit;
     const recent = (iso, s) => iso && Date.now() - new Date(iso).getTime() < s * 1000;
+    const bgNow = cal.background, moved = st.calibrated && st.wall && st.wall.changed && st.wall.calibrated && st.wall.game;
     if (last && last.result !== 'accepted' && recent(last.at, 20)) {
       v.tone = 'warn'; v.kicker = 'Sensor set-up';
       v.title = last.result === 'failed' ? 'Calibration stopped' : 'Calibration cancelled';
@@ -538,6 +559,21 @@ function view(name) {
     } else if (name === 'idle') {
       v.tone = 'warn'; v.kicker = 'Ball sensor'; v.title = 'Not calibrated yet';
       v.sub.push(STAY ? 'Start the set-up from the sensor page.' : 'Start the set-up with key 2, or from the sensor page.');
+    } else if (bgNow && recent(bgNow.at, 20)) {
+      // Key 1 on its own: say how it went, or the technician cannot know.
+      v.kicker = 'Step 1 · The empty wall';
+      if (bgNow.ok && warning('background-hides')) { v.tone = 'warn'; v.title = 'Measured, but something was in the way'; }
+      else if (bgNow.ok) { v.tone = 'ok'; v.title = 'Empty wall measured'; }
+      else { v.tone = 'bad'; v.title = 'Not measured'; v.sub.push('The sensor sent too little while the empty wall was measured. The earlier measurement stays in use. Press 1 again.'); }
+    } else if (moved) {
+      // The picture is not the size it had when the sensor was calibrated: on a wall PC with
+      // one screen this is the only place that can say so.
+      const w = st.wall, sz = (x) => x.w + ' × ' + x.h;
+      v.tone = 'bad'; v.kicker = 'Ball sensor'; v.title = 'Calibrate again';
+      v.sub.push(`<span class="bad">The picture was ${sz(w.calibrated)} when the sensor was calibrated and is ${sz(w.game)} now: hits land beside the ball.</span> ` +
+        (w.bars ? 'Press F11 for full screen first; if this stays, do the set-up again (key 2).'
+          : w.calibratedInWindow ? 'Do the set-up again, in full screen as it is now (key 2).'
+            : 'Start the wall browser the way it was started then, or do the set-up again (key 2).'));
     } else {
       v.tone = 'ok'; v.kicker = 'Ball sensor'; v.title = 'Sensor ready';
       if (fitNow) v.sub.push(`Calibrated ${when(fitNow.acceptedAt)} · average error ${cm(fitNow.rmsCm)}`);
@@ -587,7 +623,7 @@ function place(panel, v, key) {
   else if (v.avoid && v.avoid.length) {
     if (placed.key === key) return;                     // decided already for this target
     let best = -1e9;
-    for (const sh of ['wide', 'narrow']) {
+    for (const sh of v.wide ? ['xwide', 'wide', 'narrow'] : ['wide', 'narrow']) {
       panel.dataset.shape = sh;
       const w = panel.offsetWidth + 36, h = panel.offsetHeight + 28;
       if (sh === 'narrow' && w > 800) continue;
@@ -599,7 +635,7 @@ function place(panel, v, key) {
             if (!dx && !dy) cost += o[4]; else gap = Math.min(gap, Math.hypot(dx, dy));
           }
           // free of everything first, then roomy, then near the top middle where one looks first
-          const score = -cost * 1000 + gap - Math.abs(cx - SW / 2) * 0.03 - cy * 0.02 - (sh === 'narrow' ? 40 : 0);
+          const score = -cost * 1000 + gap - Math.abs(cx - SW / 2) * 0.03 - cy * 0.02 - (sh === 'narrow' ? 40 : sh === 'wide' && v.wide ? 20 : 0);
           if (score > best) { best = score; x = cx; y = cy; shape = sh; }
         }
       }

@@ -102,17 +102,51 @@ function checkSetting(key, value) {
   return { ok: true, value: v };
 }
 
-function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
+// { data } from a JSON file, data null when it is missing or unreadable. A leading byte order
+// mark (Notepad's "UTF-8 with BOM", PowerShell 5) is ignored.
+function parseFile(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { return { data: null, missing: e.code === 'ENOENT' }; }
+  try { return { data: JSON.parse(text.replace(/^﻿/, '')), missing: false }; } catch (e) { return { data: null, missing: false }; }
 }
 
-// Write through a temporary file so a crash never leaves half a calibration behind.
+// problems: an array that gets a line when the file exists but cannot be read, or when an
+// older copy (.tmp left by an interrupted save, .bak kept by the last save) had to be used.
+function readJson(file, problems) {
+  const main = parseFile(file);
+  if (main.data && typeof main.data === 'object') return main.data;
+  const name = path.basename(file);
+  for (const alt of [file + '.tmp', file + '.bak']) {
+    const r = parseFile(alt);
+    if (r.data && typeof r.data === 'object') {
+      if (problems) problems.push(name + (main.missing ? ' was missing' : ' could not be read') + ': the copy in ' + path.basename(alt) + ' was used instead. Check that it is the latest one.');
+      return r.data;
+    }
+  }
+  if (!main.missing && problems) problems.push(name + ' could not be read (damaged file?): it was ignored and the sensor started without it.');
+  return null;
+}
+
+// Write through a temporary file that is flushed to disk before it replaces the old one, so a
+// crash or a power cut never leaves half a calibration behind. The previous file is kept as .bak.
 function writeJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 1));
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, JSON.stringify(data, null, 1));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try { fs.copyFileSync(file, file + '.bak'); } catch (e) { /* no earlier file */ }
   fs.renameSync(tmp, file);
 }
+
+// Settings files written before SETTINGS_VERSION held every setting, defaults included, so an
+// old checkout's defaults stayed pinned. These were the defaults then that have changed since.
+const SETTINGS_VERSION = 2;
+const OLD_DEFAULTS = { wallWidth: 10, wallBottom: 0, bottomStrip: null, mergeWindow: 0.25 };
 
 const r3 = (v) => Math.round(v * 1000) / 1000;
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -177,17 +211,24 @@ class Bridge extends EventEmitter {
       recordings: path.join(this.dataDir, 'recordings'),
     };
 
+    this.fileProblems = [];
     this.settings = defaults();
-    const saved = readJson(this.files.settings);
+    this.settingsMigrated = [];
+    let oldSettings = false;
+    const saved = readJson(this.files.settings, this.fileProblems);
     if (saved && typeof saved === 'object') {
+      // A whole-object file from a checkout before the 5 m wall (no wallHeight yet): its
+      // untouched old defaults give way to today's.
+      const old = oldSettings = !saved.version && !('wallHeight' in saved) && Object.keys(OLD_DEFAULTS).every((k) => k in saved);
       for (const key of Object.keys(saved)) {
+        if (old && key in OLD_DEFAULTS && saved[key] === OLD_DEFAULTS[key]) { this.settingsMigrated.push(key); continue; }
         const c = checkSetting(key, saved[key]);
         if (c.ok) this.settings[key] = c.value;
       }
     }
-    const cal = readJson(this.files.calibration);
+    const cal = readJson(this.files.calibration, this.fileProblems);
     this.calibration = cal && cal.sensors && typeof cal.sensors === 'object' ? cal : { version: 1, sensors: {} };
-    const bgs = readJson(this.files.background);
+    const bgs = readJson(this.files.background, this.fileProblems);
     this.backgrounds = bgs && bgs.sensors && typeof bgs.sensors === 'object' ? bgs : { version: 1, sensors: {} };
 
     this.sensors = new Map();
@@ -199,6 +240,7 @@ class Bridge extends EventEmitter {
     this.stray = 0;                 // datagrams that were not PAVO packets
     this.faults = 0;                // exceptions caught while handling sensor data
     this.lastError = null;
+    if (oldSettings) this._saveSettings();
 
     this.capture = null;            // background capture in progress
     this.lastBackground = null;
@@ -663,11 +705,22 @@ class Bridge extends EventEmitter {
   }
 
   _save(name, data) {
+    const what = 'Could not write ' + this.files[name] + ': ';
     try {
       writeJson(this.files[name], data);
+      if (this.lastError && this.lastError.startsWith(what)) this.lastError = null;
     } catch (e) {
-      this.lastError = 'Could not write ' + this.files[name] + ': ' + e.message;
+      this.lastError = what + e.message;
     }
+  }
+
+  // Only the settings that differ from the defaults are stored, so a later change of a
+  // default reaches a PC that has saved its settings before.
+  _saveSettings() {
+    const def = defaults();
+    const out = { version: SETTINGS_VERSION };
+    for (const key of Object.keys(this.settings)) if (this.settings[key] !== def[key]) out[key] = this.settings[key];
+    this._save('settings', out);
   }
 
   // ------------------------------------------------------------------------------------
@@ -1093,7 +1146,7 @@ class Bridge extends EventEmitter {
             if (r.ok) this.settings[key] = r.value; else rejected.push(key);
           }
         }
-        this._save('settings', this.settings);
+        this._saveSettings();
         this.merger.configure(this.settings);
         for (const s of this.sensors.values()) s.det.configure(this.settings);
         return { ok: true, settings: this.settings, rejected };
@@ -1189,6 +1242,8 @@ class Bridge extends EventEmitter {
     if (this.stray > 200 && !this.sensors.size) warn('unknown-packets', 'Data is arriving on the sensor port but it is not in the PAVO packet format.');
     if (this.sourceState.state === 'error') warn('source', 'Sensor input: ' + this.sourceState.error);
     if (this.lastError) warn(this.faults ? 'internal' : 'disk', this.lastError);
+    for (const text of this.fileProblems) warn('file', text);
+    if (this.settingsMigrated.length) warn('settings-migrated', 'The settings file came from an older version of this program: ' + this.settingsMigrated.join(', ') + ' went back to today\'s defaults. Check the wall size settings.');
     const ball = this.settings.ballDiameter, offset = this.settings.planeOffset;
     // Fewest balls are missed with the plane about 0.78 ball diameters out
     // (docs/detection-study.md). From 0.87 on the ball barely reaches the plane and the rate

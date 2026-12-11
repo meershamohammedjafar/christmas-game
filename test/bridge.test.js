@@ -684,12 +684,47 @@ test('settings: validated, clamped, saved, applied at once', () => {
   assert.equal(again.state().derived.bottomStrip, 0.25);
   r = again.command({ cmd: 'settings', reset: true });
   assert.deepEqual(r.settings, defaults());
-  // A damaged settings file is ignored, not fatal.
+  // Only what differs from the defaults is stored, with a version.
+  again.command({ cmd: 'settings', set: { ballDiameter: 0.12 } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')), { version: 2, ballDiameter: 0.12 });
+  // A damaged settings file is not fatal: the copy kept by the last save is used, and the
+  // status says so.
   fs.writeFileSync(path.join(dir, 'settings.json'), '{ not json');
   fs.writeFileSync(path.join(dir, 'calibration.json'), '[]');
+  const fallback = new Bridge({ dataDir: dir });
+  assert.deepEqual(fallback.settings, defaults(), 'the .bak holds the reset settings');
+  assert.ok(fallback.status().warnings.some((w) => w.code === 'file' && /settings\.json could not be read.*\.bak/.test(w.text)));
+  fs.rmSync(path.join(dir, 'settings.json.bak'));
   const broken = new Bridge({ dataDir: dir });
   assert.deepEqual(broken.settings, defaults());
   assert.equal(broken.mode, 'idle');
+  assert.ok(broken.status().warnings.some((w) => w.code === 'file' && /settings\.json could not be read/.test(w.text)));
+  // A file saved with a byte order mark (Notepad, PowerShell 5) reads normally.
+  fs.writeFileSync(path.join(dir, 'settings.json'), '﻿' + JSON.stringify({ ballDiameter: 0.12, planeOffset: 0.095 }));
+  const bom = new Bridge({ dataDir: dir });
+  assert.equal(bom.settings.ballDiameter, 0.12);
+  assert.equal(bom.settings.planeOffset, 0.095);
+  assert.ok(!bom.status().warnings.some((w) => w.code === 'file'));
+});
+
+test('settings: a whole-object file from an older checkout gives up its old defaults, nothing else', () => {
+  const dir = tmpDir();
+  const old = Object.assign(defaults(), { wallWidth: 10, wallBottom: 0, bottomStrip: null, mergeWindow: 0.25, ballDiameter: 0.12 });
+  delete old.wallHeight; delete old.minWidth;
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(old));
+  const b = new Bridge({ dataDir: dir });
+  assert.equal(b.settings.wallWidth, 5);
+  assert.equal(b.settings.wallBottom, 0.4);
+  assert.equal(b.settings.bottomStrip, 0);
+  assert.equal(b.settings.mergeWindow, 0.15);
+  assert.equal(b.settings.ballDiameter, 0.12, 'a setting the technician changed stays');
+  const w = b.status().warnings.find((x) => x.code === 'settings-migrated');
+  assert.ok(w && /wallWidth/.test(w.text));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')), { version: 2, ballDiameter: 0.12 });
+  // A file written by this version (it has wallHeight) keeps the same values.
+  const kept = tmpDir();
+  fs.writeFileSync(path.join(kept, 'settings.json'), JSON.stringify(OLD_WALL));
+  assert.equal(new Bridge({ dataDir: kept }).settings.wallWidth, 10);
 });
 
 test('status: sensor health, wall layout check, moving a calibration to another address', () => {

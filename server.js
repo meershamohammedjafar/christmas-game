@@ -48,6 +48,15 @@ function send(res, code, type, data) {
   res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
   res.end(data);
 }
+// Replace a file by another; on Windows a virus scanner can hold the old one for a moment.
+function renameOver(from, to) {
+  for (let i = 0; ; i++) {
+    try { return fs.renameSync(from, to); } catch (e) {
+      if (i >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (i + 1)); } catch (x) { /* try again at once */ }
+    }
+  }
+}
 // A whole file, or the byte range the browser asks for (its audio player seeks with ranges).
 function sendFile(req, res, file, type) {
   const size = fs.statSync(file).size;
@@ -78,7 +87,9 @@ function readBody(req, limit) {
 function parseArgs(argv) {
   const out = { lidar: null };
   let source = null, dataDir, port, replayAs;
+  const sensorOptions = [];
   for (let i = 0; i < argv.length; i++) {
+    if (/^--(lidar-|replay-)/.test(argv[i])) sensorOptions.push(argv[i]);
     const a = argv[i], next = argv[i + 1];
     const value = next !== undefined && !next.startsWith('--') ? next : undefined;
     if (a === '--lidar') { source = { type: 'udp', address: value }; if (value !== undefined) i++; }
@@ -95,12 +106,15 @@ function parseArgs(argv) {
     // calibration and the empty-wall measurement stored for that sensor apply to it.
     if (source.type === 'replay' && replayAs) source.id = replayAs;
     out.lidar = { source, dataDir };
+  } else if (sensorOptions.length) {
+    // --lidar-port and the like do nothing without --lidar or --replay: say so at the start.
+    out.ignored = sensorOptions;
   }
   return out;
 }
 
 // Starts the server. options: { port, host, lidar: { source, dataDir } | null, quiet }.
-// Returns { server, bridge, close }.
+// Returns { server, bridge, pages, close }.
 function start(options) {
   const o = options || {};
   const clients = new Set();
@@ -126,30 +140,60 @@ function start(options) {
     const text = JSON.stringify(c);
     if (text === savedCfgText || text.length > 8192) return;
     savedCfg = c; savedCfgText = text;
-    try { fs.writeFileSync(cfgFile + '.tmp', text); fs.renameSync(cfgFile + '.tmp', cfgFile); } catch (e) { /* kept in memory */ }
+    try { fs.writeFileSync(cfgFile + '.tmp', text); renameOver(cfgFile + '.tmp', cfgFile); } catch (e) {
+      // Kept in memory; say it once in the server window, because after a restart it is gone.
+      if (!o.quiet && !keepCfg.told) { keepCfg.told = true; console.log('  The game settings could not be saved to ' + cfgFile + ' (' + (e.code || e.message) + '): they hold until the server stops.'); }
+    }
   }
 
+  // A page that stays connected but stops reading (a tab frozen by a dialog) must not make
+  // the server keep everything for it: the fast sensor topics are skipped for it, and when
+  // even the rest piles up it is dropped. It reconnects by itself and gets a fresh state.
+  const SLOW = 256 * 1024, STUCK = 2 * 1024 * 1024;
+  const FAST = { lidar: 1, 'lidar.cal': 1, 'lidar.scan': 1, 'lidar.live': 1 };
   function broadcast(msg, only) {
     const line = 'data: ' + JSON.stringify(msg) + '\n\n';
     // "only" names a stream a client must have asked for (?scan=1, ?live=1); the game page
     // never asks, so the high-rate sensor streams never reach it.
-    for (const c of clients) if (!only || c[only]) c.write(line);
+    for (const c of clients) {
+      if (only && !c[only]) continue;
+      const waiting = c.writableLength || 0;
+      if (waiting > STUCK) { clients.delete(c); c.destroy(); pagesChanged(); continue; }
+      if (waiting > SLOW && FAST[msg.t]) continue;
+      c.write(line);
+    }
   }
+  // Which pages are connected: "wall" is a game page (every one of them plays and counts on
+  // its own, so there must be exactly one), "setup" the set-up page shown over it. Pages of
+  // an older build do not say what they are; while one of those is connected the count is
+  // not known.
+  function pages() {
+    const n = { wall: 0, setup: 0, other: 0, unknown: 0 };
+    for (const c of clients) n[c.role === 'wall' ? 'wall' : c.role === 'setup' ? 'setup' : c.role ? 'other' : 'unknown']++;
+    return n;
+  }
+  function pagesChanged() { if (bridge) { const n = pages(); bridge.setPages(n.unknown && !n.wall ? null : n); } }
 
-  let bridge = null;
+  let bridge = null, up = false, heldBack = null, sayHeldBack = () => {};
   if (o.lidar) {
     const { Bridge } = require('./lidar/bridge.js');
     bridge = new Bridge(o.lidar);
     if (!o.quiet) {
       // Say it in this window when the sensor port cannot be opened (once, until it opens).
       let failed = false;
-      bridge.on('source-error', (err) => {
-        if (failed) return;
-        failed = true;
+      const say = (err) => {
         console.log('\n  Ball sensor: cannot listen on UDP port ' + bridge.source.port + ' (' + (err.code || err.message) + ').');
         console.log(err.code === 'EADDRINUSE' ? '  Another program is using that port (PavoView, the Python tools): close it.' : '  Check the address given after --lidar: it must belong to this PC.');
         console.log('  The server keeps trying every 3 seconds.\n');
+      };
+      bridge.on('source-error', (err) => {
+        if (failed) return;
+        failed = true;
+        // Not before the web port is open: a second copy of the server, which is about to
+        // stop because the first one holds both ports, would blame PavoView for it.
+        if (up) say(err); else heldBack = err;
       });
+      sayHeldBack = () => { if (heldBack && failed) say(heldBack); heldBack = null; };
       bridge.on('listening', (a) => { if (failed) console.log('  Ball sensor: now listening on UDP ' + a.address + ':' + a.port); failed = false; });
     }
     // A "cmd" from the bridge is a ball the sensor saw on the wall. It is marked on the
@@ -170,23 +214,32 @@ function start(options) {
       if (req.method === 'GET' && url.pathname === '/remote') { res.writeHead(302, { location: '/#remote' }); return res.end(); }
 
       if (req.method === 'GET' && url.pathname === '/api/events') {
-        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-        res.write('retry: 1500\n\n');
-        if (lastStatus) res.write('data: ' + JSON.stringify(lastStatus) + '\n\n');
-        if (savedCfg) res.write('data: ' + JSON.stringify({ t: 'cfg', d: { patch: savedCfg } }) + '\n\n');
+        // Everything that can fail is worked out before the headers go: an error after them
+        // could not be answered any more.
+        const first = [];
+        if (lastStatus) first.push(lastStatus);
+        if (savedCfg) first.push({ t: 'cfg', d: { patch: savedCfg } });
         if (bridge) {
           // A page that has just loaded gets the sensor state at once, and is told which wall
           // page should be showing (a browser restarted mid-calibration finds its way back).
           res.wantScan = url.searchParams.get('scan') === '1';
           res.wantLive = url.searchParams.get('live') === '1';
-          for (const m of [{ t: 'lidar', d: bridge.status() }, { t: 'lidar.cal', d: bridge.calState() }, { t: 'nav', d: { to: bridge.wallPage } }]) {
-            res.write('data: ' + JSON.stringify(m) + '\n\n');
-          }
+          first.push({ t: 'lidar', d: bridge.status() }, { t: 'lidar.cal', d: bridge.calState() }, { t: 'nav', d: { to: bridge.wallPage } });
         }
+        const text = 'retry: 1500\n\n' + first.map((m) => 'data: ' + JSON.stringify(m) + '\n\n').join('');
+        // What kind of page this is. A browser page that does not say (an older build's page
+        // that reconnected) could be a game page; a program reading the stream is none.
+        const browser = String(req.headers.accept || '').includes('text/event-stream');
+        res.role = String(url.searchParams.get('role') || (browser ? '' : 'tool')).slice(0, 12);
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+        res.write(text);
         clients.add(res);
-        req.on('close', () => clients.delete(res));
+        pagesChanged();
+        req.on('close', () => { clients.delete(res); pagesChanged(); });
         return;
       }
+      // For start.bat: is a game page showing already? Plain text, so a batch file can read it.
+      if (req.method === 'GET' && url.pathname === '/api/wall-open') return send(res, 200, 'text/plain', 'WALL_OPEN=' + pages().wall + '\n');
       if (req.method === 'POST' && url.pathname === '/api/send') {
         const msg = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
         if (!msg || typeof msg.t !== 'string' || msg.t.length > 40) return send(res, 400, 'application/json', '{"error":"bad message"}');
@@ -239,16 +292,23 @@ function start(options) {
       }
       send(res, 404, 'text/plain', 'Not found');
     } catch (e) {
-      send(res, e.message === 'too large' ? 413 : 500, 'application/json', JSON.stringify({ error: e.message }));
+      // An answer that has already begun cannot get an error page: end it. Nothing a page
+      // asks for may take the server down.
+      try {
+        if (res.headersSent) res.destroy();
+        else send(res, e.message === 'too large' ? 413 : 500, 'application/json', JSON.stringify({ error: e.message }));
+      } catch (x) { try { res.destroy(); } catch (y) { /* gone already */ } }
     }
   });
 
-  const ping = setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 20000);
+  const ping = setInterval(() => { for (const c of clients) if ((c.writableLength || 0) < SLOW) c.write(': ping\n\n'); }, 20000);
   ping.unref();
 
   const port = o.port === undefined ? PORT : o.port;
   server.listen(port, o.host || '0.0.0.0', () => {
+    up = true;
     if (o.quiet) return;
+    sayHeldBack();
     const shown = server.address().port;
     // 169.254.x.x is a network port with no network behind it: no phone reaches that.
     const ips = Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal && !n.address.startsWith('169.254.')).map(n => n.address);
@@ -265,9 +325,13 @@ function start(options) {
     if (bridge) {
       const src = bridge.source, where = (src.address || '0.0.0.0') + ':' + src.port;
       const state = bridge.sourceState.state;
-      console.log('\n  Ball sensor:               ' + (src.type === 'replay' ? 'replaying ' + src.file : state === 'error' ? 'cannot open UDP ' + where + ' (see the message above)' : state === 'listening' ? 'listening on UDP ' + where : 'opening UDP ' + where));
+      console.log('\n  Ball sensor:               ' + (src.type === 'replay' ? (state === 'error' ? 'NO RECORDING: ' + bridge.sourceState.error + '. Check the path after --replay.' : 'replaying ' + src.file)
+        : state === 'error' ? 'cannot open UDP ' + where + ' (see the message above)' : state === 'listening' ? 'listening on UDP ' + where : 'opening UDP ' + where));
       // The calibration holds for one window size only, so the wall browser must always open the same way.
       console.log('  Wall browser:              always start it with start.bat (full screen, sound allowed)');
+    }
+    else if (o.ignored && o.ignored.length) {
+      console.log('\n  Ball sensor:               OFF. ' + o.ignored.join(', ') + ' was given without --lidar or --replay, which switch the sensor on.');
     }
     console.log('\nKeep this window open.\n');
   });
@@ -275,6 +339,7 @@ function start(options) {
   return {
     server,
     bridge,
+    pages,                          // how many event streams of each kind are open
     close() {
       clearInterval(ping);
       if (bridge) bridge.stop();

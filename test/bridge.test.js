@@ -735,7 +735,9 @@ test('settings: validated, clamped, saved, applied at once', () => {
   const bom = new Bridge({ dataDir: dir });
   assert.equal(bom.settings.ballDiameter, 0.12);
   assert.equal(bom.settings.planeOffset, 0.095);
-  assert.ok(!bom.status().warnings.some((w) => w.code === 'file'));
+  assert.ok(!bom.status().warnings.some((w) => w.code === 'file' && /settings\.json/.test(w.text)));
+  // The calibration file written above holds valid JSON of the wrong shape: that is said too.
+  assert.ok(bom.status().warnings.some((w) => w.code === 'file' && /calibration\.json does not hold what this program expects/.test(w.text)));
 });
 
 test('settings: a whole-object file from an older checkout gives up its old defaults, nothing else', () => {
@@ -1196,7 +1198,7 @@ test('server without a sensor flag behaves as before', async () => {
     const page = await request(port, 'GET', '/');
     assert.equal(page.status, 200);
     assert.ok(page.text.includes('window.CSC_SERVER=true'));
-    assert.ok(!page.text.includes('CSC_LIDAR'), 'the game page is untouched');
+    assert.ok(!page.text.includes('window.CSC_LIDAR=true'), 'the game page is not told that a sensor is on');
     assert.equal((await request(port, 'GET', '/remote')).status, 302);
     for (const url of ['/sensor', '/calibrate', '/api/lidar/state', '/nothing']) assert.equal((await request(port, 'GET', url)).status, 404, url);
     assert.equal((await request(port, 'POST', '/api/lidar/cmd', { cmd: 'game' })).status, 404);
@@ -1407,9 +1409,22 @@ test('venue: the defaults are the 5 m x 2 m wall 0.4 m above the stage, with tar
   b.command({ cmd: 'settings', set: { ballDiameter: 0.12, planeOffset: 0.095 } });
   assert.deepEqual(codes(), []);
   b.command({ cmd: 'settings', set: { planeOffset: 0.11 } });
-  assert.match(b.status().warnings.find((w) => w.code === 'plane-offset').text, /9\.4 cm.*barely reaches/);
+  assert.match(b.status().warnings.find((w) => w.code === 'plane-offset').text, /barely reaches.*9\.4 cm.*balls of 14 cm or more/);
   b.command({ cmd: 'settings', set: { planeOffset: 0.06 } });
   assert.match(b.status().warnings.find((w) => w.code === 'plane-offset').text, /fast balls/);
+  // The site's case: the beam fixed at 11 cm, 9 cm balls. Both ways out are named, and the
+  // ball that cannot reach the beam is refused as the thing to hold on the targets.
+  b.command({ cmd: 'settings', set: { ballDiameter: 0.09, planeOffset: 0.11 } });
+  const site = b.status();
+  assert.match(site.warnings.find((w) => w.code === 'plane-offset').text, /does not reach the beam at all.*two in three.*7 cm.*balls of 14 cm or more/);
+  assert.match(site.warnings.find((w) => w.code === 'probe-cannot-reach').text, /9 cm ball.*does not reach.*11 cm.*tube or a bottle.*6 cm thick or more/);
+  assert.equal(site.probe.problem, 'cannot-reach');
+  assert.equal(site.probe.minThickness, 0.06);
+  b.command({ cmd: 'settings', set: { probe: 'tube', probeDiameter: 0.04 } });
+  assert.match(b.status().warnings.find((w) => w.code === 'probe-too-thin').text, /4 cm tube is too thin.*6 cm thick or more/);
+  b.command({ cmd: 'settings', set: { probeDiameter: 0.07 } });
+  assert.equal(b.status().probe.problem, null);
+  assert.ok(!b.status().warnings.some((w) => /^probe-/.test(w.code)));
 });
 
 test('venue: a session with the sensor under the bottom edge; hits land where the ball is, the floor stays out', () => {
@@ -1453,5 +1468,485 @@ test('venue: a session with the sensor under the bottom edge; hits land where th
     h.step(20);
     assert.equal(game().length, before, 'nothing below the picture is a hit');
     assert.deepEqual(h.bridge.status().obstructions, []);
+  }
+});
+
+// ---------------------------------------------------------------------------------------
+// The second review: what the first days on site showed (floor-level sensor, a beam beyond
+// the ball, one screen, Windows). Simulated like everything else in this file.
+
+test('a calibration file entry without a fit is left out with a remark, and nothing a page asks for can stop the server', async () => {
+  const dir = tmpDir();
+  const world = makeWorld({ venue: true });
+  const h = harness(world, dir);
+  h.calibrate();
+  h.bridge.stop();
+  // A hand-edited or damaged file: one good entry, one without a fit, one that is nothing.
+  const file = path.join(dir, 'calibration.json');
+  const good = JSON.parse(fs.readFileSync(file, 'utf8'));
+  good.sensors['192.168.10.150'] = { preset: 'reach' };
+  good.sensors['192.168.10.151'] = null;
+  good.sensors['192.168.10.152'] = { fit: { matrix: [1, 2, 3] } };
+  fs.writeFileSync(file, JSON.stringify(good));
+  const b = new Bridge({ dataDir: dir });
+  assert.deepEqual(Object.keys(b.calibration.sensors), [h.id], 'the good entry stays');
+  assert.equal(b.mode, 'run');
+  const s = b.status();
+  assert.equal(s.warnings.filter((w) => w.code === 'file' && /holds no usable calibration/.test(w.text)).length, 3);
+  assert.ok(b.state().calibration[h.id].wallOutline);
+  // Only bad entries: idle, and still no exception anywhere.
+  fs.writeFileSync(file, JSON.stringify({ sensors: { '192.168.10.150': { preset: 'reach' } } }));
+  const none = new Bridge({ dataDir: dir });
+  assert.equal(none.mode, 'idle');
+  none.feedScan('192.168.10.150', world.scan(1), 1);
+  none.tick(1.1);
+  assert.equal(none.status().calibrated, false);
+  assert.equal(none.faults, 0);
+  assert.ok(none.state().status);
+
+  // The server: even if the status itself throws, the page gets an error and the server lives.
+  const app = server.start({ port: 0, host: '127.0.0.1', quiet: true, lidar: { dataDir: dir } });
+  await new Promise((resolve) => app.server.once('listening', resolve));
+  const port = app.server.address().port;
+  try {
+    const real = app.bridge.status.bind(app.bridge);
+    app.bridge.status = () => { throw new Error('boom'); };
+    const res = await request(port, 'GET', '/api/events');
+    assert.equal(res.status, 500);
+    assert.equal((await request(port, 'GET', '/api/lidar/state')).status, 500);
+    app.bridge.status = real;
+    assert.equal((await request(port, 'GET', '/')).status, 200, 'still serving');
+    assert.equal((await request(port, 'GET', '/api/lidar/state')).status, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test('commands: names that are not settings, sensors or targets are refused', () => {
+  const world = makeWorld();
+  const dir = tmpDir();
+  const h = harness(world, dir);
+  h.calibrate();
+  h.cmd({ cmd: 'game' });
+  const r = h.cmd({ cmd: 'settings', set: { toString: 1, hasOwnProperty: 2, constructor: 3, valueOf: 5, __proto__: 6 } });
+  assert.deepEqual(r.rejected.sort(), ['constructor', 'hasOwnProperty', 'toString', 'valueOf']);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'))).sort(), ['bottomStrip', 'version', 'wallBottom', 'wallHeight', 'wallWidth']);
+  assert.equal(h.cmd({ cmd: 'adopt', from: 'constructor', to: h.id }).error, 'bad-sensor');
+  assert.equal(h.cmd({ cmd: 'forget', sensor: 'toString' }).error, 'bad-sensor');
+  assert.equal(h.bridge.status().sensors[0].calibrated, true, 'the calibration is still there');
+  assert.ok(h.bridge.state().calibration[h.id]);
+  h.step(40);
+  assert.equal(h.cmd({ cmd: 'calibrate' }).ok, true);
+  h.until('target', 0);
+  for (const index of ['length', 'constructor', '1', 1.5, -1, 8]) assert.equal(h.cmd({ cmd: 'redo', index }).error, 'bad-index', String(index));
+  assert.equal(h.cmd({ cmd: 'redo', index: 0 }).ok, true);
+});
+
+test('the share of sweeps that saw the probe is a share of the last 90: early misses do not block a target for good', () => {
+  const { Dwell } = require('../lidar/bridge.js');
+  const d = new Dwell();
+  const step = 0.48 * DEG, at = { x: 1, y: 2, range: 2.2, width: 0.1 };
+  let t = 0;
+  // Missed in every fourth sweep for four seconds (a marginal probe while it is being settled)...
+  for (let i = 0; i < 125; i++) { t += PERIOD; d.update(i % 4 === 3 ? [] : [at], t, step); }
+  const tr = d.tracks[0];
+  assert.ok(tr.seen / tr.flags.length < 0.8, 'three sweeps in four at first');
+  // ...then held properly: within three seconds the share is back over the 80 % a capture needs.
+  for (let i = 0; i < 94; i++) { t += PERIOD; d.update([at], t, step); }
+  assert.equal(d.tracks.length, 1);
+  assert.equal(d.tracks[0].flags.length, 90);
+  assert.equal(d.tracks[0].seen, 90);
+});
+
+test('calibration: the second target is only taken where the wall width puts it; a probe resting short of it is not', () => {
+  const world = makeWorld();
+  const h = harness(world);
+  h.step(40);
+  assert.equal(h.cmd({ cmd: 'calibrate', preset: 'reach' }).ok, true);
+  h.touch(0);
+  const c = h.until('target', 1);
+  const t0 = c.targets[0], t1 = c.targets[1];
+  // The probe rests on the wall 70 % of the way to target 2 for ten seconds.
+  world.circles = [ball((t0.u + 0.7 * (t1.u - t0.u)) / world.px, t1.v / world.px)];
+  h.seconds(10);
+  let cal = h.cal();
+  assert.equal(cal.done, 1, 'not taken as target 2');
+  assert.equal(cal.phase, 'target');
+  assert.equal(cal.hint, 'wall-width', 'and the hint says what to check');
+  // Held on the ring, it is taken, and the rest of the session goes through.
+  world.circles = [];
+  h.seconds(1);
+  for (let i = 1; i < 8; i++) h.touch(i);
+  const fit = h.until('review').fit;
+  assert.equal(fit.level, 'green', JSON.stringify(fit.checks));
+  assert.ok(Math.abs(fit.widthM - 10) < 0.05);
+  // A held probe never switches the fit to a stretched picture by itself.
+  assert.equal(fit.model, 'similarity');
+  assert.equal(fit.reason, 'affine is switched off');
+});
+
+test('calibration: a thing lying in the sensor\'s view is not the probe: floor level is left out, and what was taken by mistake is dropped', () => {
+  const world = makeWorld({ venue: true, yaw: 1.5, sensorX: 2.56, seed: 5 });
+  const h = harness(world);
+  h.step(40);
+  assert.equal(h.cmd({ cmd: 'calibrate', preset: 'reach' }).ok, true);
+  h.until('target', 0);
+  // A ball on the stage floor in the scan plane, level with the sensor (0.18 m under the
+  // picture, the floor 0.4 m under it): never taken as target 1, and said after a while.
+  world.circles = [ball(1.2, 2.3)];
+  h.seconds(8);
+  let cal = h.cal();
+  assert.equal(cal.done, 0);
+  assert.equal(cal.phase, 'target');
+  assert.equal(cal.hint, 'floor-object');
+  // Something probe-sized higher up that is simply there (a ball stuck on the wall): taken at
+  // first, because nothing tells where target 1 is. It does not move for ten seconds after
+  // "take it off", so the point is dropped, the thing is ignored and the target asked again.
+  world.circles = [ball(1.2, 2.3), ball(1.0, 1.0)];
+  h.until('lift', 0);
+  h.seconds(4);
+  assert.equal(h.cal().hint, 'remove-probe');
+  h.seconds(7);
+  cal = h.cal();
+  assert.equal(cal.phase, 'target');
+  assert.equal(cal.index, 0);
+  assert.equal(cal.done, 0, 'the wrong point is gone');
+  assert.equal(cal.hint, 'lying-object');
+  h.seconds(3);
+  assert.equal(h.cal().done, 0, 'and the thing is not taken again');
+  // The real probe on the ring is taken with both things still there, and the session completes.
+  const tg = cal.targets[0];
+  world.circles = [ball(1.2, 2.3), ball(1.0, 1.0), ball(tg.u / world.px, tg.v / world.px)];
+  h.until('lift', 0);
+  world.circles = [ball(1.2, 2.3)];
+  for (let i = 1; i < 8; i++) {
+    const c = h.until('target', i);
+    world.circles = [ball(1.2, 2.3), ball(c.targets[i].u / world.px, c.targets[i].v / world.px)];
+    h.until('lift', i);
+    world.circles = [ball(1.2, 2.3)];
+  }
+  const fit = h.until('review').fit;
+  assert.equal(fit.level, 'green', JSON.stringify(fit.checks));
+  const matrix = h.bridge.session.fits[h.id].matrix;
+  assert.ok(matrixError(world, matrix) < 1.5, 'fit error ' + matrixError(world, matrix));
+  // Redo of a target whose probe is still on the wall: it has to come off first.
+  assert.equal(h.cmd({ cmd: 'redo', index: 3 }).ok, true);
+  const t3 = h.cal().targets[3];
+  world.circles = [ball(t3.u / world.px, t3.v / world.px)];
+  h.seconds(0.5);
+  world.circles = [];
+  h.seconds(2);
+  assert.equal(h.cal().phase, 'target');
+  h.touch(3);
+  assert.equal(h.until('review').fit.n, 8);
+});
+
+test('calibration: a probe that cannot work is refused with the way out; one of the wrong size is named, not "not seen"', () => {
+  const world = makeWorld({ venue: true });
+  const h = harness(world);
+  h.step(40);
+  // The site: 9 cm balls, the beam 11 cm from the wall. The ball ends 2 cm short of it.
+  h.cmd({ cmd: 'settings', set: { ballDiameter: 0.09, planeOffset: 0.11 } });
+  let r = h.cmd({ cmd: 'calibrate' });
+  assert.equal(r.error, 'probe-cannot-reach');
+  assert.match(r.text, /9 cm ball.*does not reach.*11 cm.*tube or a bottle end-on.*6 cm thick or more.*at least 14 cm long/);
+  assert.equal(h.cal().active, false);
+  // A ball 1.5 cm wider than the beam distance reaches it.
+  h.cmd({ cmd: 'settings', set: { ballDiameter: 0.125 } });
+  assert.equal(h.bridge.status().probe.problem, null);
+  // The settings as they were on the wall PC: "the game ball", with the size of a 4 cm tube.
+  h.cmd({ cmd: 'settings', set: { ballDiameter: 0.09, probeDiameter: 0.04 } });
+  r = h.cmd({ cmd: 'calibrate' });
+  assert.equal(r.error, 'probe-cannot-reach');
+  assert.match(r.text, /set to the game ball, with a size of 4 cm.*does not reach.*choose "A tube or bottle held end-on"/);
+  h.cmd({ cmd: 'settings', set: { probe: 'tube', probeDiameter: 0.05 } });
+  r = h.cmd({ cmd: 'calibrate' });
+  assert.equal(r.error, 'probe-too-thin');
+  assert.match(r.text, /5 cm tube is too thin.*6 cm thick or more/);
+  // A refusal leaves a running session alone.
+  h.cmd({ cmd: 'settings', set: { probeDiameter: 0.07 } });
+  assert.equal(h.cmd({ cmd: 'calibrate' }).ok, true);
+  const id = h.cal().id;
+  h.cmd({ cmd: 'settings', set: { probeDiameter: 0.04 } });
+  assert.equal(h.cmd({ cmd: 'calibrate' }).error, 'probe-too-thin');
+  assert.equal(h.cal().id, id);
+  assert.deepEqual(h.cal().probe, { type: 'tube', diameter: 0.07 });
+
+  // On the ring, but not the size that was entered: the hint says what the sensor measured.
+  const c = h.until('target', 0);
+  const tg = c.targets[0], on = (d) => [{ x: tg.u / world.px, y: tg.v / world.px, r: d / 2 }];
+  const hintAfter = (circles, seconds) => { world.circles = circles; h.seconds(seconds); const k = h.cal(); world.circles = []; h.seconds(1.5); return k; };
+  let k = hintAfter(on(0.025), 5);
+  assert.equal(k.hint, 'too-thin');
+  assert.ok(k.seen.widthCm <= 4 && k.seen.needCm === 6, JSON.stringify(k.seen));
+  k = hintAfter(on(0.30), 5);
+  assert.equal(k.hint, 'too-wide');
+  assert.ok(k.seen.widthCm > 20, JSON.stringify(k.seen));
+  assert.equal(h.cal().done, 0);
+  h.cmd({ cmd: 'cancel' });
+  h.cmd({ cmd: 'settings', set: { probeDiameter: 0.3 } });
+  assert.equal(h.cmd({ cmd: 'calibrate', background: false }).ok, true);
+  h.until('target', 0);
+  k = hintAfter(on(0.07), 5);
+  assert.equal(k.hint, 'size-smaller');
+  // With the size right, a 7 cm tube calibrates the wall; the touch check then uses its size too.
+  h.cmd({ cmd: 'cancel' });
+  h.cmd({ cmd: 'settings', set: { probeDiameter: 0.07 } });
+  assert.equal(h.cmd({ cmd: 'calibrate', background: false }).ok, true);
+  for (let i = 0; i < 8; i++) {
+    const t = h.until('target', i).targets[i];
+    world.circles = [{ x: t.u / world.px, y: t.v / world.px, r: 0.035 }];
+    h.until('lift', i);
+    world.circles = [];
+  }
+  const fit = h.until('review').fit;
+  assert.equal(fit.level, 'green', JSON.stringify(fit.checks));
+  const matrix = h.bridge.session.fits[h.id].matrix;
+  assert.ok(matrixError(world, matrix) < 1.5, 'fit error ' + matrixError(world, matrix));
+  assert.equal(h.cmd({ cmd: 'accept' }).ok, true);
+  assert.equal(h.bridge.mode, 'verify');
+  assert.equal(h.bridge.sensors.get(h.id).det.radius, 0.035);
+});
+
+test('the taped sensor position shows a calibration that is off by the same amount everywhere', () => {
+  const world = makeWorld({ venue: true });
+  const h = harness(world);
+  h.step(40);
+  // The sensor is 0.18 m under the picture and 2.5 m from the left. Every target is marked
+  // 5 cm too low (a tube that droops the same way each time): the points fit together, the
+  // sensor seems 5 cm nearer to the picture than it is, and a ball then lands 5 cm too high.
+  h.cmd({ cmd: 'settings', set: { sensorBelow: 0.18, sensorFromLeft: 2.5 } });
+  assert.equal(h.cmd({ cmd: 'calibrate' }).ok, true);
+  for (let i = 0; i < 8; i++) h.touch(i, [0, 0.05]);
+  let fit = h.until('review').fit;
+  const check = fit.checks.find((c) => c.id === 'sensor');
+  assert.equal(check.level, 'amber');
+  assert.match(check.text, /0\.13 m below the bottom edge, the tape measure says 0\.18 m: hits will land about 5 cm too high/);
+  assert.equal(fit.level, 'amber');
+  h.cmd({ cmd: 'cancel' });
+  // Marked properly, the same check is green.
+  assert.equal(h.cmd({ cmd: 'calibrate', background: false }).ok, true);
+  for (let i = 0; i < 8; i++) h.touch(i);
+  fit = h.until('review').fit;
+  assert.equal(fit.checks.find((c) => c.id === 'sensor').level, 'green');
+  assert.equal(fit.level, 'green', JSON.stringify(fit.checks));
+});
+
+test('the wall browser\'s window: not full screen is refused and named, the size is the one the targets were shown at, zoom is no change', () => {
+  const world = makeWorld();
+  const h = harness(world);
+  h.step(40);
+  // A normal browser window with tabs on the 2000 x 800 wall: the picture has black bars.
+  h.cmd({ cmd: 'viewport', page: 'game', w: 1992, h: 668, dpr: 1, visible: true });
+  let s = h.bridge.status();
+  assert.deepEqual(s.wall.bars, { window: { w: 1992, h: 668 }, pictureW: 1670, pictureH: 668 });
+  assert.match(s.warnings.find((w) => w.code === 'not-full-screen').text, /1992 x 668.*shrunk to 1670 x 668.*F11/);
+  let r = h.cmd({ cmd: 'calibrate' });
+  assert.equal(r.error, 'wall-not-full-screen');
+  assert.match(r.text, /not full screen.*F11/);
+  assert.equal(h.cal().active, false);
+  // Asked to go on all the same: the rings are closer together on the wall, the session
+  // follows, and the review says why the width is off instead of "enter it in the settings".
+  assert.equal(h.cmd({ cmd: 'calibrate', anyWindow: true }).ok, true);
+  h.cmd({ cmd: 'viewport', page: 'calibrate', w: 1992, h: 668, dpr: 1 });
+  const k = (668 / 800) / (1992 / 2000);
+  for (let i = 0; i < 8; i++) {
+    const t = h.until('target', i).targets[i];
+    world.circles = [ball(5 + (t.u / world.px - 5) * k, 2 + (t.v / world.px - 2) * k)];
+    h.until('lift', i);
+    world.circles = [];
+  }
+  let cal = h.until('review');
+  assert.equal(cal.needForce, true);
+  assert.match(cal.fit.checks.find((c) => c.id === 'width').text, /the wall browser was not full screen.*Do not change the width setting.*F11/);
+  h.cmd({ cmd: 'cancel' });
+
+  // Full screen (F11 on this wall: 2000 x 799). The window changes after the targets were
+  // marked, before the result is accepted: the stored size is the one the targets were shown at.
+  h.cmd({ cmd: 'viewport', page: 'game', w: 2000, h: 799, dpr: 1, visible: true });
+  h.cmd({ cmd: 'viewport', page: 'calibrate', w: 2000, h: 799, dpr: 1 });
+  assert.equal(h.bridge.status().wall.bars, null);
+  assert.equal(h.cmd({ cmd: 'calibrate', background: false }).ok, true);
+  for (let i = 0; i < 8; i++) h.touch(i);
+  h.until('review');
+  h.cmd({ cmd: 'viewport', page: 'calibrate', w: 1992, h: 668, dpr: 1 });
+  h.cmd({ cmd: 'viewport', page: 'game', w: 1992, h: 668, dpr: 1, visible: true });
+  assert.equal(h.cmd({ cmd: 'accept' }).ok, true);
+  assert.deepEqual(h.bridge.calibration.sensors[h.id].viewport, { w: 2000, h: 799, dpr: 1 });
+  s = h.bridge.status();
+  assert.equal(s.wall.changed, true, 'the game runs in another window size now');
+  assert.equal(s.wall.calibratedInWindow, false);
+  // Back in full screen (the kiosk window is one pixel taller than F11): no alarm.
+  h.cmd({ cmd: 'viewport', page: 'game', w: 2000, h: 800, dpr: 1, visible: true });
+  assert.equal(h.bridge.status().wall.changed, false);
+  // Zoomed to 125 % (Ctrl and +): another size in page units, the same picture on the wall.
+  h.cmd({ cmd: 'viewport', page: 'game', w: 1600, h: 640, dpr: 1.25, visible: true });
+  s = h.bridge.status();
+  assert.equal(s.wall.changed, false);
+  assert.equal(s.wall.bars, null);
+  // The game says when it is in a background tab; its size is then only the last known one.
+  h.cmd({ cmd: 'viewport', page: 'game', w: 1600, h: 640, dpr: 1.25, visible: false });
+  assert.equal(h.bridge.status().wall.visible, false);
+
+  // A window that changes size between two targets: the result says so and cannot be
+  // accepted without force.
+  h.cmd({ cmd: 'game' });
+  h.cmd({ cmd: 'viewport', page: 'game', w: 2000, h: 800, dpr: 1, visible: true });
+  h.cmd({ cmd: 'viewport', page: 'calibrate', w: 2000, h: 800, dpr: 1 });
+  assert.equal(h.cmd({ cmd: 'calibrate', background: false }).ok, true);
+  for (let i = 0; i < 4; i++) h.touch(i);
+  h.cmd({ cmd: 'viewport', page: 'calibrate', w: 2000, h: 760, dpr: 1 });
+  for (let i = 4; i < 8; i++) h.touch(i);
+  cal = h.until('review');
+  assert.equal(cal.needForce, true);
+  assert.match(cal.fit.checks.find((c) => c.id === 'window').text, /changed size during the set-up \(2000 x 800, then 2000 x 760\)/);
+});
+
+test('a touch check that is being used is not ended by the idle timeout', () => {
+  const world = makeWorld();
+  const h = harness(world);
+  h.calibrate();
+  assert.equal(h.bridge.mode, 'verify');
+  world.circles = [ball(5, 2)];
+  h.step(5);
+  for (let i = 0; i < 3; i++) { h.t += 15 * 60; h.step(5); }
+  assert.equal(h.bridge.mode, 'verify', 'three quarters of an hour of touching the wall, no button pressed');
+  world.circles = [];
+  h.step(5);
+  h.t += 21 * 60;
+  h.step(2);
+  assert.equal(h.bridge.mode, 'run', 'left alone, it returns to the game');
+});
+
+test('saving: a refused replace is tried again; a failure is told at the button; the newer .tmp is used at the next start', () => {
+  const world = makeWorld();
+  const dir = tmpDir();
+  const h = harness(world, dir);
+  const file = path.join(dir, 'settings.json');
+  const real = fs.renameSync;
+  let refuse = 1;
+  fs.renameSync = (...a) => { if (refuse > 0 && String(a[1]).endsWith('settings.json')) { refuse--; const e = new Error('EPERM: operation not permitted, rename'); e.code = 'EPERM'; throw e; } return real(...a); };
+  try {
+    // Refused once (a virus scanner had the file open for a moment): saved all the same.
+    let r = h.cmd({ cmd: 'settings', set: { ballDiameter: 0.12 } });
+    assert.equal(r.ok, true);
+    assert.equal(r.saved, undefined);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ballDiameter, 0.12);
+    // Refused for good: the reply says so, the old file stays, the new data waits in .tmp.
+    refuse = 99;
+    r = h.cmd({ cmd: 'settings', set: { ballDiameter: 0.09, planeOffset: 0.11 } });
+    assert.equal(r.ok, true);
+    assert.equal(r.saved, false);
+    assert.match(r.saveError, /Could not write.*EPERM/);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ballDiameter, 0.12);
+    assert.ok(h.bridge.status().warnings.some((w) => w.code === 'disk'));
+  } finally {
+    fs.renameSync = real;
+  }
+  // The .tmp must be the newer of the two for the next start to prefer it.
+  const later = new Date(Date.now() + 5000);
+  fs.utimesSync(file + '.tmp', later, later);
+  const again = new Bridge({ dataDir: dir });
+  assert.equal(again.settings.ballDiameter, 0.09);
+  assert.equal(again.settings.planeOffset, 0.11);
+  assert.ok(again.status().warnings.some((w) => w.code === 'file' && /settings\.json: the last save had not been finished.*\.tmp was used and put in its place/.test(w.text)));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ballDiameter, 0.09, 'and it is in place now');
+  assert.ok(!fs.existsSync(file + '.tmp'));
+  // The next good save clears the remark.
+  again.command({ cmd: 'settings', set: { margin: 0.05 } });
+  assert.ok(!again.status().warnings.some((w) => w.code === 'file'));
+  // A missing main file: the .bak is the save before the last, and the remark says so.
+  fs.rmSync(file);
+  const older = new Bridge({ dataDir: dir });
+  assert.equal(older.settings.margin, 0.04, 'the save before the last one');
+  assert.ok(older.status().warnings.some((w) => w.code === 'file' && /settings\.json was missing.*\.bak.*save before the last one/.test(w.text)));
+});
+
+test('recordings are named after the PC\'s own date and time', () => {
+  const world = makeWorld();
+  const h = harness(world);
+  h.step(5);
+  const before = new Date();
+  const r = h.cmd({ cmd: 'record', seconds: 1 });
+  assert.equal(r.ok, true);
+  h.cmd({ cmd: 'record', stop: true });
+  const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-10_10_10_101\.pavo$/.exec(r.files[0]);
+  assert.ok(m, r.files[0]);
+  const named = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  assert.ok(Math.abs(named.getTime() - before.getTime()) < 3000, r.files[0] + ' against local ' + before);
+});
+
+test('server: pages say what they are; the game open twice is reported, and start.bat can ask whether it is showing', async () => {
+  const dir = tmpDir();
+  const app = server.start({ port: 0, host: '127.0.0.1', quiet: true, lidar: { dataDir: dir } });
+  await new Promise((resolve) => app.server.once('listening', resolve));
+  const port = app.server.address().port;
+  const open = [];
+  const connect = async (query) => { const c = events(port, query); open.push(c); await c.ready; await new Promise((resolve) => setTimeout(resolve, 30)); return c; };
+  try {
+    assert.equal((await request(port, 'GET', '/api/wall-open')).text, 'WALL_OPEN=0\n');
+    await connect('?role=sensor');
+    assert.equal(app.bridge.status().wall.open, 0, 'the sensor page is open, the game is not');
+    const wall = await connect('?role=wall');
+    await connect('?role=remote');
+    await connect('?live=1&role=setup');
+    assert.equal((await request(port, 'GET', '/api/wall-open')).text, 'WALL_OPEN=1\n');
+    let s = app.bridge.status();
+    assert.equal(s.wall.open, 1);
+    assert.ok(!s.warnings.some((w) => w.code === 'two-walls'));
+    const second = await connect('?role=wall');
+    s = app.bridge.status();
+    assert.equal(s.wall.open, 2);
+    assert.match(s.warnings.find((w) => w.code === 'two-walls').text, /open 2 times.*close the extra tab or window/);
+    second.close(); wall.close();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(app.bridge.status().wall.open, 0);
+    assert.equal((await request(port, 'GET', '/api/wall-open')).text, 'WALL_OPEN=0\n');
+    // A program that reads the stream (the simulator's follower) is no page at all.
+    await connect('');
+    assert.equal(app.bridge.status().wall.open, 0);
+    // A browser page of an older build does not say what it is: then the count is not known.
+    const old = http.get({ host: '127.0.0.1', port, path: '/api/events', headers: { accept: 'text/event-stream' } });
+    old.on('error', () => {});
+    await new Promise((resolve) => old.once('response', resolve));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(app.bridge.status().wall.open, null);
+    old.destroy();
+  } finally {
+    for (const c of open) c.close();
+    await app.close();
+  }
+});
+
+test('server command line: sensor options without --lidar are noticed', () => {
+  assert.deepEqual(server.parseArgs(['--lidar-port', '2369']), { lidar: null, ignored: ['--lidar-port'] });
+  assert.equal(server.parseArgs(['--lidar', '--lidar-port', '2369']).ignored, undefined);
+});
+
+test('server: a page that stops reading is dropped; nothing is kept for it without limit', { timeout: 30000 }, async () => {
+  const net = require('net');
+  const app = server.start({ port: 0, host: '127.0.0.1', quiet: true });
+  await new Promise((resolve) => app.server.once('listening', resolve));
+  const port = app.server.address().port;
+  // A raw client that asks for the event stream and then never reads a byte.
+  const stuck = net.connect(port, '127.0.0.1');
+  stuck.on('error', () => {});
+  await new Promise((resolve) => stuck.once('connect', resolve));
+  stuck.pause();
+  stuck.write('GET /api/events?role=frozen HTTP/1.1\r\nHost: x\r\n\r\n');
+  const good = events(port, '?role=reader');
+  await good.ready;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  try {
+    assert.equal(app.pages().other, 2, JSON.stringify(app.pages()));
+    const big = 'x'.repeat(60000);
+    let sent = 0;
+    for (; sent < 1500 && app.pages().other === 2; sent++) await request(port, 'POST', '/api/send', { t: 'note', d: { i: sent, big } });
+    assert.equal(app.pages().other, 1, 'the server let go of the client that did not read (after ' + sent + ' messages of 60 KB)');
+    assert.ok(await good.wait(() => good.of('note').length >= sent - 1), 'the client that reads got every message');
+    assert.equal((await request(port, 'GET', '/')).status, 200);
+  } finally {
+    stuck.destroy(); good.close();
+    await app.close();
   }
 });

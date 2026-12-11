@@ -141,6 +141,14 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:13px;color:var(--soft);
   header,#alarm{grid-column:1/-1}
   #colA{position:sticky;top:8px}
 }
+/* A very wide, low screen (the LED wall itself, 2000 x 800): three columns, so the buttons that
+   finish a step are on the screen without scrolling. */
+@media(min-width:1700px){
+  main{max-width:1940px;grid-template-columns:minmax(0,1fr) minmax(0,2fr)}
+  #colB{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 20px;align-items:start}
+  #colB>#steps{grid-row:1/span 6}
+  .tlist{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}
+}
 </style>
 </head>
 <body>
@@ -198,7 +206,8 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:13px;color:var(--soft);
       <details>
         <summary>The wall screen</summary>
         <p>The sensor is calibrated for the picture exactly as the wall browser shows it. If the browser window later has another size (no longer full screen, a toolbar showing, another zoom), every hit lands beside the ball. This page then shows a red warning at the top.</p>
-        <p>So the wall PC must always start the browser the same way. Double-click <b>start.bat</b> in the game's folder on the wall PC: it starts the server and opens the wall browser (Edge, or Chrome where it is installed) in kiosk mode, which is always full screen, with sound allowed. To restart only the browser, press Alt+F4 on the wall and double-click start.bat again. On the wall PC, open only this page and the remote in other windows, never a second copy of the game (http://localhost:<span id="kioskPort">8080</span>) or of the set-up page.</p>
+        <p>So the wall PC must always start the browser the same way. Double-click <b>start.bat</b> in the game's folder on the wall PC: it starts the server and opens the wall browser (Edge, or Chrome where it is installed) in kiosk mode, which is always full screen, with sound allowed. To restart only the browser, press Alt+F4 on the wall and double-click start.bat again (while the game is still showing, start.bat leaves it alone). On the wall PC, open only this page and the remote in other windows, never a second copy of the game (http://localhost:<span id="kioskPort">8080</span>) or of the set-up page.</p>
+        <p><b>One screen and no phone?</b> Everything on this page's six steps can be done on the wall itself with the keyboard: on the game, press <b>Ctrl+Alt+S</b>. The wall then shows the set-up page with the keys for each step. This page is then only needed for the settings; open it in a second browser window and switch with Alt+Tab, and do not zoom or resize the game's window.</p>
         <p class="dimtext">Put a shortcut to start.bat in the Windows Startup folder, and set the display to 2000 × 800. The set-up page appears on top of the game without leaving it, so the picture cannot change between calibrating and playing. If you change the display or the browser, calibrate again.</p>
       </details>
     </section>
@@ -246,7 +255,7 @@ let toastTimer = 0;
 function toast(text, bad) {
   const t = $('#toast');
   t.textContent = text; t.className = bad ? 'bad' : ''; t.hidden = false;
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, bad ? 6000 : 2600);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, bad ? Math.max(6000, text.length * 60) : 2600);
 }
 
 const ERR = {
@@ -259,12 +268,20 @@ const ERR = {
   'no-target': 'No target is waiting right now.',
   'no-session': 'No calibration is running.',
   'nothing-to-cancel': 'Nothing is running.',
+  'bad-index': 'That target does not exist.',
 };
-async function send(body, okText) {
+const ON_WALL_PC = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+async function send(body, okText, quiet) {
   let r = null;
-  try { r = await (await fetch('/api/lidar/cmd', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json(); } catch (e) {}
-  if (!r) toast('No connection to the wall PC. Check the Wi-Fi.', true);
-  else if (!r.ok) toast(ERR[r.error] || 'That did not work (' + r.error + ').', true);
+  // With a time limit: when too many pages of this server are open in one browser a request
+  // is never sent at all, and a button that does nothing without a word looks like a hung system.
+  const ctl = 'AbortController' in window ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 6000) : 0;
+  try { r = await (await fetch('/api/lidar/cmd', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: ctl ? ctl.signal : undefined })).json(); } catch (e) {}
+  clearTimeout(timer);
+  if (!r) toast(ON_WALL_PC ? 'No answer from the game server. Is its window still open? If many pages of the game are open in this browser, close the extra tabs.' : 'No connection to the wall PC. Check the Wi-Fi.', true);
+  else if (!r.ok) { if (!quiet) toast(r.text || ERR[r.error] || 'That did not work (' + r.error + ').', true); }
+  else if (r.saved === false) toast('It works for now, but it could not be saved on the wall PC, so it is lost when the server restarts. Try again in a moment.', true);
   else if (okText) toast(okText);
   return r || { ok: false };
 }
@@ -284,7 +301,7 @@ function connect() {
   if (es && (!visible || esScan !== wantScan)) { es.close(); es = null; }
   if (!visible || es) return;
   esScan = wantScan;
-  es = new EventSource('/api/events' + (wantScan ? '?scan=1' : ''));
+  es = new EventSource('/api/events?role=sensor' + (wantScan ? '&scan=1' : ''));
   es.onopen = () => { linkUp = true; loadState(); };
   es.onerror = () => { linkUp = false; render(); };
   es.onmessage = (e) => {
@@ -298,7 +315,12 @@ function connect() {
   };
 }
 function reconnectSoon() { clearTimeout(linkTimer); linkTimer = setTimeout(connect, 500); }
-document.addEventListener('visibilitychange', reconnectSoon);
+// The stream is closed while this tab is in the background. Back in front, what the page
+// holds is old by design, not a lost connection: connect at once and wait for the first news.
+let backAt = -1e9;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { backAt = performance.now(); clearTimeout(linkTimer); connect(); render(); } else reconnectSoon();
+});
 if ('IntersectionObserver' in window) new IntersectionObserver((list) => { planOnScreen = list[0].isIntersecting; reconnectSoon(); }).observe($('#planBox'));
 
 /* ---------- the six steps ---------- */
@@ -355,7 +377,7 @@ function stepInfo(n, run) {
     return { title: 'Mark the targets on the wall', done: st.calibrated || (cal.active && run === 3), note: going ? `Target ${cal.index + 1} of ${cal.targets.length}` : cal.active && run === 3 ? plural(cal.done, 'target', 'targets') + ' marked' : fit ? plural(fit.points, 'target', 'targets') + ' marked' : 'Not done yet' };
   }
   if (n === 3) return { title: 'Check the result and save', done: st.calibrated && run !== 3 && run !== 2, note: run === 3 ? 'Waiting for your decision' : fit ? `Saved ${when(fit.acceptedAt)} · average error ${cm(fit.rmsCm)}` : 'Not done yet' };
-  if (n === 4) return { title: 'Check by touch', done: touchChecked, note: run === 4 ? 'Running now' : touchChecked ? 'Checked' : 'The wall shows a mark under the ball' };
+  if (n === 4) return { title: 'Check by touch', done: touchChecked, note: run === 4 ? 'Running now' : touchChecked ? 'Checked' : 'The wall shows a mark under what you hold on it' };
   if (n === 5) return { title: 'Throw test', done: !!t.thrown, note: run === 5 ? plural(t.hits, 'ball', 'balls') + ' seen so far' : t.thrown ? `${t.hits} seen of ${t.thrown} thrown (${t.pct}%)` : 'Throw balls and count how many are seen' };
   return { title: 'Quiet check', done: !!(q && q.pass), note: run === 6 ? 'Running now' : q ? (q.pass ? `Passed: no false hits in ${Math.round(q.seconds)} s` : `${plural(q.hits, 'false hit', 'false hits')} in ${Math.round(q.seconds)} s`) : 'Nobody at the wall: nothing may be seen' };
 }
@@ -387,7 +409,7 @@ function plainWarning(w) {
     case 'packet-loss': return 'Part of what the sensor sends gets lost on the way. Check the network cable between the sensor and the wall PC.';
     case 'clock': return 'What the sensor sends arrives late now and then. Close other programs on the wall PC.';
     case 'slow-scan': return 'The sensor turns too slowly; it should make 30 sweeps a second. Slower sweeps miss more balls. Support can set this with the maker\'s program.';
-    case 'plane-offset': return set.ballDiameter ? `"Sensor beam distance from the wall" is set to ${Math.round(set.planeOffset * 100)} cm, which does not suit ${Math.round(set.ballDiameter * 100)} cm balls. Fewest balls are missed when the beam passes about ${(Math.round(set.ballDiameter * 156) / 2)} cm from the wall (three quarters of the ball), and rather a little closer than further out.` : w.text;
+    case 'not-full-screen': return w.text + ' (If the wall PC has only this one screen and no phone is at hand: on the game, Ctrl+Alt+S opens the set-up with keys, so no second tab is needed.)';
     default: return w.text;
   }
 }
@@ -405,14 +427,33 @@ function miniMap() {
   return s + '</svg>';
 }
 
-const HINTS = {
-  'two-objects': 'Two things are touching the wall. Only the ball may touch it.',
-  'not-seen': 'The sensor does not see the ball there. Press it flat on the wall, on the ring.',
-  'wall-width': 'The sensor sees one thing on the wall, but not where "Wall width" in Settings says this ring is. If the ball is on the ring, measure the picture and correct "Wall width", then start again.',
-  'brace-the-probe': 'It keeps moving. Hold the ball steadier, with both hands.',
-  'remove-probe': 'Take the ball off the wall so the next target can show.',
-  'no-data': 'The sensor has stopped sending. Check its cable.',
-};
+// What is held on the targets, in words: from the running session, else from the settings.
+function probeNow() {
+  const p = (cal && cal.active && cal.probe) || (st && st.probe) || { type: 'ball', diameter: 0.15 };
+  return { type: p.type, size: Math.round(p.diameter * 1000) / 10, name: p.type === 'hand' ? 'your fist' : p.type === 'tube' ? 'the tube' : 'the ball' };
+}
+// The hint of a calibration session in plain words. "Not seen" is kept for "nothing is
+// there": when the sensor sees something of the wrong size, it says what it measured.
+function hintText(h) {
+  const p = probeNow(), seen = cal && cal.seen, w = seen ? seen.widthCm + ' cm' : 'something';
+  switch (h) {
+    case 'two-objects': return `Two things are touching the wall. Only ${p.name} may touch it.`;
+    case 'not-seen': return p.type === 'tube' ? 'The sensor does not see the tube there. Hold it end-on on the ring, flat against the wall.' : `The sensor does not see ${p.name} there. Press it flat on the wall, on the ring.`;
+    case 'too-thin': return `The sensor sees something only ${w} wide there. That is too thin for it at this distance: use something ${seen ? Math.ceil(seen.needCm) + ' cm thick or more' : 'thicker'}, and enter its thickness under "Size of what you hold on the targets".`;
+    case 'size-smaller': return `The sensor sees something ${w} wide there, but "Size of what you hold on the targets" says ${p.size} cm. Cancel, correct the size in Settings, and start again.`;
+    case 'too-wide': return `The sensor sees something ${w} wide there, wider than ${p.name} (${p.size} cm). Keep your hand, arm and body out of the beam in front of the wall; if ${p.name} really is that wide, correct "Size of what you hold on the targets".`;
+    case 'wall-width': return `The sensor sees one thing on the wall, but not where "Wall width" in Settings says this ring is. Either target 1 was taken from something else (redo target 1), or the setting is off: if ${p.name} is on the ring, measure the picture and correct "Wall width", then start again.`;
+    case 'not-full-screen': return 'The sensor sees it, but too close to target 1: the picture does not fill the wall browser, so the rings are closer together than on the full wall. Cancel, press F11 on the wall, and start again.';
+    case 'floor-object': return `Something lying at the foot of the wall (a ball on the floor, a foot) is in the sensor's view. It is ignored: take it away, then hold ${p.name} on the ring.`;
+    case 'lying-object': return `What was taken for ${p.name} has not moved since, so that point was dropped. If something is lying or leaning there (a ball on the floor, a foot), it is ignored from now on. Take ${p.name} off the wall, then hold it on the ring again.`;
+    case 'blocked': return 'Something stands between the sensor and the ring, perhaps your leg: the sensor looks along the wall from below. Step to the other side and keep your feet back from the wall.';
+    case 'seen-on-and-off': return 'The sensor sees it only now and then. Hold it square to the wall and still, or use something thicker.';
+    case 'brace-the-probe': return `It keeps moving. Hold ${p.name} steadier, with both hands.`;
+    case 'remove-probe': return `Take ${p.name} off the wall so the next target can show.`;
+    case 'no-data': return 'The sensor has stopped sending. Check its cable.';
+    default: return '';
+  }
+}
 
 // The target layouts the server offers, described from where their targets really are.
 const PRESET_NAMES = { reach: 'Targets within easy reach', full: 'Targets over the whole wall' };
@@ -424,7 +465,7 @@ function presetChoices() {
   return keys.map((k) => {
     const top = Math.min(...all[k].map((t) => t.v)), high = floor + (SH - top) / pxm;      // highest target above the floor
     let text = plural(all[k].length, 'target', 'targets') + '. The highest is ' + high.toFixed(1) + ' m above the floor';
-    text += reach && high > reach + 0.05 ? ': hold the ball up on a short stick for the top ones.' : ', within arm\'s reach.';
+    text += reach && high > reach + 0.05 ? (probeNow().type === 'tube' ? ': stand on a step for the top ones.' : ': hold the ball up on a short stick for the top ones.') : ', within arm\'s reach.';
     return `<label class="choice"><input type="radio" name="preset" value="${esc(k)}" ${preset === k ? 'checked' : ''}><b>${esc(PRESET_NAMES[k] || k)}</b><span>${text}</span></label>`;
   }).join('');
 }
@@ -449,7 +490,8 @@ function stepBody(n, run, next) {
   if (n === 2) {
     if (run === 2) {
       const lastDone = [...cal.targets].reverse().find((t) => t.state === 'done' && t.index !== cal.index);
-      return `<p class="lead">${cal.phase === 'lift' ? 'Got it. Take the ball off the wall' : `Target ${cal.index + 1} of ${cal.targets.length}: press the ball on the glowing ring`}</p>
+      const pn = probeNow();
+      return `<p class="lead">${cal.phase === 'lift' ? 'Got it. Take ' + pn.name + ' off the wall' : `Target ${cal.index + 1} of ${cal.targets.length}: ${pn.type === 'tube' ? 'hold the tube end-on' : 'press ' + pn.name} on the glowing ring`}</p>
         ${miniMap()}
         <div class="bar"><i data-bar="progress"></i></div>
         <p class="hintline" data-live="hint"></p>
@@ -461,16 +503,29 @@ function stepBody(n, run, next) {
         </div>
         <p class="dimtext">Skip a target you cannot reach. Four or more targets, including far left and far right, give a good result.</p>`;
     }
-    const probeHand = set.probe === 'hand';
-    return `<p>The wall shows numbered targets, one at a time. Press the ball flat on the ring, centre it on the small cross and hold still until the ring is full (about a second). Take it away and walk to the next one.</p>
+    const pr = st.probe || {}, pcm = (m) => Math.round(m * 1000) / 10 + ' cm';
+    // What is held on the targets decides the instructions. A probe that cannot work (a ball
+    // that ends short of the beam, a tube too thin for the far targets) is said here, with the
+    // way out, and the set-up does not start with it.
+    const problem = (st.warnings.find((w) => w.code === 'probe-cannot-reach' || w.code === 'probe-too-thin') || {}).text;
+    const how = pr.type === 'tube'
+      ? `<p>The wall shows numbered targets, one at a time. Hold the tube (or bottle) <b>end-on</b>: its end flat on the wall with the small cross in its middle, the tube pointing straight out from the wall, your hand at its far end. Hold still until the ring is full (about a second), take it away and walk to the next one.</p>
       <ul class="tips">
-        <li>${probeHand ? 'Use your fist, knuckles on the cross and forearm straight out from the wall. Never a flat hand.' : 'Use the game ball, pushed against the wall with a flat hand from behind. Not a bare hand: the sensor would see your wrist, not your palm.'}</li>
-        <li>Only the ball may touch the wall. Do not lean on the wall with your other hand, and keep your feet and legs back from it.</li>
-      </ul>
+        <li>The sensor's beam passes ${pcm(pr.planeOffset)} in front of the wall and measures the tube where it crosses it. Off square by 10 degrees is ${Math.max(1, Math.round(pr.planeOffset * 100 * 0.176))} cm of error: look along the tube and keep it square, the same on the upper and the lower row.</li>
+        <li>It must be stiff, ${pcm(pr.minThickness)} thick or more and at least ${pcm(pr.minLength)} long. Its thickness is entered as ${pcm(pr.diameter)}: measure it, and correct "Size of what you hold on the targets" in Settings if that is not right.</li>
+        <li>Nothing else in the ${pcm(pr.planeOffset)} in front of the wall: not your other hand, not your feet or legs, and no balls on the floor at the foot of the wall.</li>
+      </ul>`
+      : `<p>The wall shows numbered targets, one at a time. Press ${pr.type === 'hand' ? 'your fist' : 'the ball'} flat on the ring, centre it on the small cross and hold still until the ring is full (about a second). Take it away and walk to the next one.</p>
+      <ul class="tips">
+        <li>${pr.type === 'hand' ? 'Use your fist, knuckles on the cross and forearm straight out from the wall. Never a flat hand.' : 'Use the game ball, pushed against the wall with a flat hand from behind. Not a bare hand: the sensor would see your wrist, not your palm.'}</li>
+        <li>Only ${pr.type === 'hand' ? 'the fist' : 'the ball'} may touch the wall. Do not lean on the wall with your other hand, keep your feet and legs back from it, and leave no balls on the floor at its foot.</li>
+      </ul>`;
+    const noWall = st.wall && st.wall.open === 0 ? '<div class="verdict warn"><b>The game is not open on the wall PC</b><span>The targets are shown by the game\'s page, so there is nowhere to show them now. Start the wall with start.bat first.</span></div>' : '';
+    return `${noWall}${problem ? `<div class="verdict bad"><b>${pr.problem === 'too-thin' ? 'This tube is too thin' : 'The ball does not reach the sensor beam'}</b><span>${esc(problem)}</span></div><div class="btns">${btn('showProbe', 'Show me that setting', 'primary')}</div>` : how}
       ${presetChoices()}
       ${bgReady() ? `<label class="checkline"><input type="checkbox" id="withBg" ${withBackground ? 'checked' : ''}><span>Measure the empty wall first (recommended)</span></label>` : ''}
-      <div class="btns">${btn('calibrate', st.calibrated ? 'Calibrate again' : 'Start the set-up', primary)}</div>
-      <p class="dimtext">${st.calibrated ? 'The saved calibration stays in use until you accept a new one.' : 'The wall switches to the set-up page by itself.'}</p>`;
+      <div class="btns">${btn('calibrate', st.calibrated ? 'Calibrate again' : 'Start the set-up', problem ? '' : primary, problem ? 'disabled' : '')}</div>
+      <p class="dimtext">${st.calibrated ? 'The saved calibration stays in use until you accept a new one. ' : ''}The wall switches to the set-up page by itself. If this page is open on the wall PC's only screen, the targets are in the game's tab: switch to it (Ctrl+Tab), or do the whole set-up there with the keyboard (Ctrl+Alt+S on the game; the keys are shown on the wall).</p>`;
   }
   if (n === 3) {
     if (run === 3) {
@@ -484,15 +539,17 @@ function stepBody(n, run, next) {
         s += `<div class="verdict ${head[0]}"><b>${head[1]}</b><span>Average error ${cm(f.rmsCm)} · the wall measures ${f.widthM.toFixed(2)} m wide</span></div>`;
         s += '<ul class="checks">' + f.checks.map((c) => `<li class="${c.level}">${esc(plainCheck(c, f))}</li>`).join('') + '</ul>';
       }
+      // The decision first, the single targets after it: on a low, wide screen the buttons
+      // would otherwise be below the edge.
+      s += '<div class="btns">';
+      if (cal.canAccept && !cal.needForce) s += btn('accept', 'Accept and save', 'primary');
+      else if (cal.canAccept) s += btn('acceptForce', 'Accept anyway', 'danger');
+      s += btn('cancel', st.calibrated ? 'Cancel and keep the earlier calibration' : 'Cancel') + '</div>';
       s += '<div class="tlist">' + cal.targets.map((t) => {
         const done = t.state === 'done';
         const text = !done ? (t.state === 'skipped' ? 'Skipped' : 'Not done') : t.flagged ? `Off by ${cm(t.residualCm)}: this one looks wrong` : t.residualCm === null ? 'Captured' : `Off by ${cm(t.residualCm)}`;
         return `<div class="trow ${done ? (t.flagged ? 'flag' : '') : 'off'}"><span class="tn">${t.index + 1}</span><span>${text}</span>${btn('redo', done ? 'Redo' : 'Do it now', 'small', `data-index="${t.index}"`)}</div>`;
       }).join('') + '</div>';
-      s += '<div class="btns">';
-      if (cal.canAccept && !cal.needForce) s += btn('accept', 'Accept and save', 'primary');
-      else if (cal.canAccept) s += btn('acceptForce', 'Accept anyway', 'danger');
-      s += btn('cancel', st.calibrated ? 'Cancel and keep the earlier calibration' : 'Cancel') + '</div>';
       if (f && f.ok) {
         s += `<details class="sub"><summary>More numbers</summary><pre>${esc([
           'Method: ' + f.model + (f.mirror ? ', mirrored' : '') + ' (mirror decided by ' + f.mirrorDecided + ')',
@@ -519,16 +576,18 @@ function stepBody(n, run, next) {
   }
   if (n === 4) {
     if (run === 4) {
-      return `<p class="lead">Hold the ball on the wall and look at the wall</p>
-        <p>A gold mark must sit right under the ball. Try the four corners, the middle, and low down near the sensor.</p>
+      const pr = st.probe || {}, withTube = pr.type === 'tube' || pr.ballReaches === false, thing = withTube ? 'the tube' : 'the ball';
+      return `<p class="lead">Hold ${thing} on the wall and look at the wall</p>
+        <p>A gold mark must sit right under ${withTube ? 'the end of the tube, held end-on and square as on the targets' : 'the ball'}. Try the four corners, the middle, and low down near the sensor.</p>
         <ul class="tips">
-          <li>Check with the ball, not with a hand: a hand is seen at the wrist, so the mark sits below it.</li>
-          <li>To measure how far the sensor's beam is from the wall: bring the ball slowly towards the wall and stop when a mark first appears. The gap between the ball and the wall is that distance. Do it near the sensor and at both top corners; the three should agree within about 2 cm.</li>
+          ${pr.ballReaches === false ? `<li>The game balls end short of the sensor's beam (${Math.round(pr.planeOffset * 100)} cm from the wall), so a ball held on the wall shows no mark. That is as it should be: balls are seen in flight.</li>` : ''}
+          <li>Not with a bare hand: a hand is seen at the wrist, so the mark sits below it.</li>
+          <li>To measure how far the sensor's beam is from the wall: bring a ball slowly towards the wall and stop when a mark first appears. The gap between the ball and the wall is that distance. Do it near the sensor and at both top corners; the three should agree within about 2 cm.</li>
           <li>The small blue arrow on the wall's edge shows where the calibration thinks the sensor is. It must point at the real sensor.</li>
         </ul>
-        <div class="btns">${btn('verifyOk', 'The mark is under the ball: go on', 'primary')}${btn('verifyBad', 'It is off: calibrate again')}</div>`;
+        <div class="btns">${btn('verifyOk', 'The mark is under it: go on', 'primary')}${btn('verifyBad', 'It is off: calibrate again')}</div>`;
     }
-    return `<p>The wall shows a gold mark under whatever touches it. Hold the ball on the wall in a few places and see whether the mark sits under it. This is the proof that the calibration is right.</p>
+    return `<p>The wall shows a gold mark under whatever reaches the sensor's beam in front of it. Hold ${(st.probe || {}).type === 'tube' || (st.probe || {}).ballReaches === false ? 'the tube' : 'the ball'} on the wall in a few places and see whether the mark sits under it. This is the proof that the calibration is right.</p>
       <div class="btns">${btn('verify', 'Start the touch check', primary, st.calibrated ? '' : 'disabled')}</div>`;
   }
   if (n === 5) {
@@ -567,7 +626,8 @@ function stepBody(n, run, next) {
 
 function renderSteps() {
   const run = runningStep(), next = run ? 0 : nextStep();
-  if (run !== lastActive) { manual = null; lastActive = run; }
+  const moved = run !== lastActive;
+  if (moved) { manual = null; lastActive = run; }
   const open = manual !== null ? manual : (run || (next >= 1 && next <= 6 ? next : 0));
   const list = $('#stepList');
   if (!list.children.length) {
@@ -587,10 +647,12 @@ function renderSteps() {
     body.hidden = !isOpen;
     if (isOpen) put(body, stepBody(n, run, next)); else { body.innerHTML = ''; delete shownHtml[body.id]; }
   }
+  // A step that has just started is brought on the screen (on a low, wide screen it may be below the edge).
+  if (moved && run && list.children[run - 1] && list.children[run - 1].scrollIntoView) { try { list.children[run - 1].scrollIntoView({ block: 'nearest' }); } catch (e) { /* older browser */ } }
   // values that change all the time are written into the page without rebuilding it
   const live = {
     capLeft: String(Math.ceil((cal.active ? cal.countdown : cal.capture ? cal.capture.countdown : 0) || 0)),
-    hint: cal.active ? (HINTS[cal.hint] || (cal.phase === 'lift' ? '' : cal.progress > 0 ? 'Hold still…' : 'Waiting for the ball on the ring.')) : '',
+    hint: cal.active ? (hintText(cal.hint) || (cal.phase === 'lift' ? '' : cal.progress > 0 ? 'Hold still…' : 'Waiting for ' + probeNow().name + ' on the ring.')) : '',
     testHits: String(st.test.hits),
     testPct: st.test.thrown ? `${st.test.hits} seen of ${st.test.thrown} thrown: ${st.test.pct}%. ${st.test.pct >= 95 ? 'That is good.' : st.test.pct >= 85 ? 'A bit low: check "Ball size" and "Sensor beam distance from the wall" in the settings.' : 'Too low. Bigger balls are seen more reliably; also check "Sensor beam distance from the wall" in the settings.'}` : 'Type how many balls you threw to get the percentage.',
     quietLeft: String(Math.ceil(st.quiet.remaining || 0)),
@@ -599,7 +661,7 @@ function renderSteps() {
   for (const el of document.querySelectorAll('[data-live]')) {
     const v = live[el.dataset.live];
     if (v !== undefined && el.textContent !== v) el.textContent = v;
-    if (el.dataset.live === 'hint') el.classList.toggle('warn-t', !!(cal.active && HINTS[cal.hint]));
+    if (el.dataset.live === 'hint') el.classList.toggle('warn-t', !!(cal.active && hintText(cal.hint)));
     if (el.dataset.live === 'quietHits') el.classList.toggle('bad-t', st.quiet.hits > 0);
     if (el.dataset.live === 'testPct') { el.classList.toggle('ok-t', st.test.thrown && st.test.pct >= 95); el.classList.toggle('warn-t', !!st.test.thrown && st.test.pct < 95); }
   }
@@ -608,7 +670,11 @@ function renderSteps() {
   // What the wall shows, and the way back to the game.
   const onSetup = st.wallPage === 'calibrate';
   const busy = cal.active || cal.capture;
-  put('#wallFoot', `<span>The wall is showing ${onSetup ? 'the <b>set-up page</b>' : 'the <b>game</b>'}.</span>` +
+  const wl = st.wall || {};
+  const wallSays = wl.open === 0 ? 'The game is <b>not open</b> on the wall PC.'
+    : wl.visible === false ? `The game's tab is <b>in the background</b> on the wall PC (it holds ${onSetup ? 'the set-up page' : 'the game'}): switch to it with Ctrl+Tab.`
+      : `The wall is showing ${onSetup ? 'the <b>set-up page</b>' : 'the <b>game</b>'}.`;
+  put('#wallFoot', `<span>${wallSays}</span>` +
     (onSetup ? btn('game', busy ? 'Stop and show the game' : 'Show the game on the wall', next === 7 ? 'primary' : 'small') : ''));
 }
 
@@ -616,8 +682,15 @@ function renderSteps() {
 function renderHealth() {
   let tone = 'info', head = 'Connecting', text = '';
   const stale = st && performance.now() - stAt > 4000;
+  const justBack = performance.now() - backAt < 3000 && document.visibilityState === 'visible';
   if (!st || !cal) { /* first load */ }
-  else if (!linkUp || stale) { tone = 'bad'; head = 'No connection to the wall PC'; text = 'This page is not getting anything from the game server. Check that your phone is on the venue Wi-Fi and that the server window is open on the wall PC.'; }
+  else if ((!linkUp || stale) && justBack) { /* this tab was in the background: the news is on its way */ }
+  else if (!linkUp || stale) {
+    tone = 'bad';
+    head = ON_WALL_PC ? 'No connection to the game server' : 'No connection to the wall PC';
+    text = ON_WALL_PC ? 'This page is not getting anything from the game server on this PC. Check that its window ("Christmas Star Challenge server") is still open.'
+      : 'This page is not getting anything from the game server. Check that your phone is on the venue Wi-Fi and that the server window is open on the wall PC.';
+  }
   else if (st.noData) { tone = 'bad'; head = 'Sensor offline'; text = 'The wall PC is not getting anything from the sensor. Balls are not detected.'; }
   else if (cal.active || cal.capture) { tone = 'info'; head = 'Set-up in progress'; text = 'The game gets no hits until the set-up is finished.'; }
   else if (!st.calibrated) { tone = 'warn'; head = 'Not calibrated yet'; text = 'Balls are not detected until the steps below are done.'; }
@@ -648,17 +721,33 @@ function renderHealth() {
   // The wall picture: its size must be the one it had when the sensor was calibrated.
   const wl = st.wall || {};
   const sz = (v) => v.w + ' × ' + v.h;
-  f += `<dt>Wall screen</dt><dd>${wl.game ? 'showing ' + (st.wallPage === 'calibrate' ? 'the set-up page' : 'the game') + ', picture ' + sz(wl.game) + (wl.changed ? ' <span class="bad-t">(was ' + sz(wl.calibrated) + ' when calibrated)</span>' : '') : '<span class="warn-t">the game is not open on the wall PC yet</span>'}</dd>`;
+  const page = st.wallPage === 'calibrate' ? 'the set-up page' : 'the game';
+  let wallText;
+  if (wl.open === 0) wallText = '<span class="warn-t">the game is not open on the wall PC</span>' + (wl.game ? ' (last picture ' + sz(wl.game) + ')' : '');
+  else if (!wl.game) wallText = '<span class="warn-t">the game is not open on the wall PC yet</span>';
+  else {
+    wallText = (wl.visible === false ? `<span class="warn-t">${page} is in a background tab</span>, last known picture ` : 'showing ' + page + ', picture ') + sz(wl.game) +
+      (wl.changed ? ' <span class="bad-t">(was ' + sz(wl.calibrated) + ' when calibrated)</span>' : '') +
+      (wl.bars ? ' <span class="bad-t">not full screen</span>' : '') +
+      (wl.open > 1 ? ` <span class="bad-t">open ${wl.open} times</span>` : '');
+  }
+  f += `<dt>Wall screen</dt><dd>${wallText}</dd>`;
   put('#facts', f);
   const alarm = $('#alarm');
   alarm.hidden = !wl.changed;
   if (wl.changed) {
     alarm.children[0].textContent = 'The wall picture changed size: hits land in the wrong place';
-    alarm.children[1].textContent = `The sensor was calibrated with the picture at ${sz(wl.calibrated)}, now it is ${sz(wl.game)}. Close the wall browser (Alt+F4) and start it again with start.bat, which opens it full screen (see "The wall screen" below), or calibrate again.`;
+    // What helps depends on which of the two sizes is the full-screen one.
+    const was = `The sensor was calibrated with the picture at ${sz(wl.calibrated)}, now it is ${sz(wl.game)}. `;
+    alarm.children[1].textContent = was + (wl.calibratedInWindow
+      ? 'It was calibrated in a normal browser window, where the picture is shrunk and has black bars. Restarting the browser cannot bring that back: with the wall in full screen as it is used (F11, or started with start.bat), do steps 1 to 3 again.'
+      : wl.bars ? 'The wall browser is no longer full screen. Press F11 on the wall, or close it (Alt+F4) and start it again with start.bat. If the size still differs then, do steps 1 to 3 again.'
+        : 'The wall browser was started another way than when it was calibrated (F11 against start.bat, another zoom, another display setting). Start it the way it was started then, or do steps 1 to 3 again the way it runs now.') +
+      (wl.visible === false ? ' (The game is in a background tab right now: this size is the last one it reported. Look again after switching to it.)' : '');
   }
 
   // Remarks from the server. The ones that this page already says in its own words are left out.
-  const skip = { 'no-data': 1, 'not-calibrated': 1, 'layout-changed': 1 };
+  const skip = { 'no-data': 1, 'not-calibrated': 1, 'layout-changed': 1, 'probe-cannot-reach': st.calibrated ? 0 : 1, 'probe-too-thin': st.calibrated ? 0 : 1 };
   const notes = st.warnings.filter((w) => !skip[w.code]);
   $('#notes').hidden = !notes.length;
   put('#notes', notes.map((w) => `<li>${esc(plainWarning(w))}</li>`).join(''));
@@ -707,7 +796,16 @@ function render() {
 const ACT = {
   open(el) { const n = Number(el.dataset.n); const run = runningStep(); const cur = manual !== null ? manual : (run || nextStep()); manual = cur === n ? 0 : n; render(); },
   background() { send({ cmd: 'background' }); },
-  calibrate() { send(Object.assign({ cmd: 'calibrate', background: bgReady() ? withBackground : true }, preset ? { preset } : {})); },
+  async calibrate() {
+    const body = Object.assign({ cmd: 'calibrate', background: bgReady() ? withBackground : true }, preset ? { preset } : {});
+    const r = await send(body, null, true);
+    if (r.ok || !r.error) return;
+    // The picture does not fill the wall browser's window: say so, and go on only when asked to.
+    if (r.error === 'wall-not-full-screen') {
+      if (confirm(r.text + '\n\nA calibration made like this does not hold once the wall is in full screen.\n\nOK: calibrate in this window all the same.\nCancel: put the wall in full screen first (recommended).')) send(Object.assign({ anyWindow: true }, body));
+    } else toast(r.text || ERR[r.error] || 'That did not work (' + r.error + ').', true);
+  },
+  showProbe() { const box = $('#setBox'); box.open = true; renderSettings(true); const row = document.querySelector('[data-setting="probe"]'); if (row) { row.scrollIntoView({ block: 'center' }); const c = row.querySelector('select'); if (c) c.focus(); } },
   skip() { send({ cmd: 'skip' }); },
   redo(el) { send({ cmd: 'redo', index: Number(el.dataset.index) }); },
   finish() { send({ cmd: 'finish' }); },
@@ -747,8 +845,8 @@ $('#supBox').addEventListener('toggle', () => { if (st) renderSupport(); });
 // [key, label, sentence, unit, factor from the stored value (metres, seconds) to the shown one]
 const SETTINGS_UI = [
   ['Ball and wall'],
-  ['ballDiameter', 'Ball size', 'How wide the balls are that players throw. Bigger balls are seen more reliably: 12 cm is the smallest that works well with one sensor, 15 cm is safer for hard throws.', 'cm', 100],
-  ['planeOffset', 'Sensor beam distance from the wall', 'How far in front of the wall surface the sensor\'s flat beam passes, measured with a ruler. About three quarters of the ball size is best (9.5 cm for a 12 cm ball, 11.5 cm for 15 cm); a little closer is better than further out.', 'cm', 100],
+  ['ballDiameter', 'Ball size', 'How wide the balls are that players throw. Bigger balls are seen more reliably: 12 cm is the smallest that works well with one sensor, 15 cm is safer for hard throws. Where the sensor cannot be moved, choose the ball to suit the beam: its distance from the wall divided by 0.78, so 14 cm or more for a beam 11 cm out.', 'cm', 100],
+  ['planeOffset', 'Sensor beam distance from the wall', 'How far in front of the wall surface the sensor\'s flat beam passes, measured with a ruler. Enter what it really is, also when it cannot be changed. About three quarters of the ball size is best (9.5 cm for a 12 cm ball, 11.5 cm for 15 cm); a little closer is better than further out.', 'cm', 100],
   ['wallWidth', 'Wall width', 'The real width of the picture on the wall. The calibration is checked against it.', 'm', 1],
   ['wallHeight', 'Wall height', 'The real height of the picture on the wall.', 'm', 1],
   ['wallBottom', 'Bottom edge above the floor', 'How high the bottom of the picture is above the floor you stand on at the wall. Used to put the calibration targets within reach.', 'm', 1],
@@ -769,8 +867,10 @@ const SETTINGS_UI = [
   ['clearTime', 'Time until the spot works again', 'After the object is gone, its spot must stay empty this long before hits count there again.', 's', 1],
   ['absorbAfter', 'Accept a forgotten object after', 'An object that has not moved for this long is treated as part of the wall, so the rest of the wall keeps working. 0 switches this off.', 's', 1],
   ['Calibration'],
-  ['probe', 'What you hold on the targets', 'The game ball gives an exact result. A fist works without a ball but can be several centimetres off.', '', 1, { ball: 'The game ball (recommended)', hand: 'A fist' }],
-  ['probeDiameter', 'Size of what you hold on the targets', 'Leave on automatic when you use the game ball.', 'cm', 100],
+  ['probe', 'What you hold on the targets', 'The game ball, where it reaches the sensor\'s beam: it must be at least 1.5 cm wider than the beam distance. Where it does not (a 9 cm ball with the beam 11 cm out), a stiff tube or a bottle held end-on, its end flat on the wall. A fist works without anything but can be several centimetres off.', '', 1, { ball: 'The game ball', tube: 'A tube or bottle held end-on', hand: 'A fist' }],
+  ['probeDiameter', 'Size of what you hold on the targets', 'The thickness of the tube or bottle, measured: about 6 cm or more, so that two of the sensor\'s beams land on it at the far targets (the page says when it is too thin). Leave on automatic when you use the game ball.', 'cm', 100],
+  ['sensorBelow', 'Sensor below the bottom edge (tape measure)', 'From the bottom edge of the picture down to the middle of the sensor\'s round window. With this entered, the result of a calibration is checked against it: a tube that droops the same way on every target fits together perfectly and still puts every hit too high.', 'cm', 100],
+  ['sensorFromLeft', 'Sensor from the left edge (tape measure)', 'From the left edge of the picture to the middle of the sensor, along the wall. Checked the same way.', 'cm', 100],
   ['dwellTime', 'Hold time on a target', 'How long the ball must be held still on each target.', 's', 1],
   ['backgroundDelay', 'Time to step away', 'Seconds between pressing the button and the empty-wall measurement.', 's', 1],
   ['backgroundSeconds', 'Length of the empty-wall measurement', 'Longer is a little more careful; 3 seconds is normally enough.', 's', 1],
@@ -783,6 +883,7 @@ const SETTINGS_UI = [
   ['minIntensity', 'Weakest reflection used', 'Reflections weaker than this are ignored. 0 keeps everything, which dark balls need.', '', 1],
   ['bounceGuard', 'Ignore the ball coming back up', 'After a hit, a new sighting low on the wall right under it is ignored for this long. 0 switches this off.', 's', 1],
   ['fastPath', 'Fastest reaction', 'Looks for balls as each piece of sensor data arrives, not once per sweep. Leave it on.', '', 1],
+  ['stretchFit', 'Allow for a stretched picture', 'Lets the calibration fit a picture that the wall shows wider or taller than it should. Leave it off: a tube or ball held a little differently on the upper and lower targets looks exactly like a stretched picture and would make the result worse.', '', 1],
 ];
 const show = (v, k) => String(Math.round(v * k * 1000) / 1000);
 
@@ -812,8 +913,9 @@ function renderSettings(force) {
       const nullable = sp[3] === 'nullable', auto = v === null;
       const val = auto ? derived[key] : v;
       ctl = `<input type="number" id="s-${key}" inputmode="decimal" min="${show(sp[1], k)}" max="${show(sp[2], k)}" step="${sp[3] === 'int' || k === 100 ? 1 : 0.05}" value="${val === undefined || val === null ? '' : show(val, k)}" ${auto ? 'disabled' : ''}><i>${unit}</i>`;
-      if (nullable) ctl += `<label class="auto"><input type="checkbox" data-auto ${auto ? 'checked' : ''}>Automatic</label>`;
-      std = sp[0] === null ? 'automatic' : show(sp[0], k) + (unit ? ' ' + unit : '');
+      const unset = /^sensor(Below|FromLeft)$/.test(key) ? 'Not measured' : 'Automatic';
+      if (nullable) ctl += `<label class="auto"><input type="checkbox" data-auto ${auto ? 'checked' : ''}>${unset}</label>`;
+      std = sp[0] === null ? unset.toLowerCase() : show(sp[0], k) + (unit ? ' ' + unit : '');
     }
     s += `<div class="set" data-setting="${key}" data-k="${k}"><label for="s-${key}"><b>${label}</b><span>${text} Standard: ${esc(std)}.</span></label><div class="ctl">${ctl}</div></div>`;
   }

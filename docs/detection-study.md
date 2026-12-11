@@ -12,6 +12,25 @@ one on a virtual clock, is calibrated through its own calibration session by a s
 technician pressing a ball on the targets, and its hit messages are compared with the
 simulator's ground truth. No transform is ever taken from the simulator's geometry.
 
+## The site as found (added after commissioning began)
+
+The study below assumes a mounting that can be adjusted: the scan plane at its best distance
+for each ball. At the site the sensor turned out to be fixed, at floor level, with the plane
+11 cm in front of the LED face, and the balls in use are 9 cm. Runs of the same code on the
+simulator set to that geometry (sensor 0.35 to 0.37 m below the picture, plane at 11 cm,
+1000 throws per cell, exact or tube calibration) gave:
+
+| Ball | 5 m/s | 8 m/s | 10 m/s | 15 m/s | 20 m/s |
+| --- | --- | --- | --- | --- | --- |
+| 9 cm | 99.9 % | 80.1 % | 68.7 % | 57.5 % | 47.1 % |
+| 12 cm | 99.9 % | 95.4 % | 88.9 % | 79.3 % | 68.2 % |
+| 15 cm | 99.9 % | 100 % | 100 % | 97.1 % | 85.7 % |
+
+These cells are not produced by `tools/detection-study.js`; `docs/SENSOR.md`, "What the
+fixed mounting means", holds the rest (ball sizes in between, softer balls, a second sensor,
+position error, balls lying on the carpet). `test/e2e.test.js` keeps two of the cells in
+check. A second seed moved the 9 cm row by up to 3 points.
+
 ## Reproducing it
 
     node tools/detection-study.js --out docs/detection-study.md

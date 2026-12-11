@@ -1,113 +1,160 @@
 # First test on the wall PC
 
-This is a first test build. It has passed its automated tests and a full run against a
-simulated sensor. It has **not** yet been run with the real sensor, the real wall or real balls.
+For the site as it is: a 5 m x 2 m LED wall (2000 x 800), the sensor fixed on the carpet at
+the foot of the wall with its beam 11 cm in front of the LEDs, 9 cm balls, one Windows 11 PC
+with Edge whose only screen is the wall, and no phone that can reach it.
 
-## 1. Before you start (once)
+The build before this one has been started on that PC and has received the sensor. This
+build's changes have passed their automated tests and runs against a simulated sensor at the
+site's measurements. **Its authors have not run it on Windows, with the real sensor or with
+real balls.** `CHANGES.md` lists what is new.
 
-1. Install **Node.js** LTS from https://nodejs.org (version 18 or newer). Nothing else to install.
-2. Unzip this folder anywhere, for example `C:\christmas-game`.
+## 1. Prepare the PC (once)
+
+1. Install **Node.js** LTS from https://nodejs.org (version 18 or newer; version 26 passes
+   the tests). Nothing else to install.
+2. Unzip this folder anywhere. A path with spaces is fine. To update, unzip over the old
+   folder or copy the folders `lidar-data` and `uploads` from it: they hold the calibration,
+   the settings and the prize images, and this build reads them as they are.
 3. Plug the PAVO sensor into the PC's Ethernet port. Set that network adapter to the static
-   address **192.168.10.67**, mask 255.255.255.0 (the address the sensor already sends to).
+   address **192.168.10.67**, mask 255.255.255.0 (the address the sensor, 192.168.10.150,
+   sends to).
 4. Close **PavoView** and any Python sensor tool. Only one program can listen to the sensor.
-5. Set the output to the LED wall to exactly **2000 x 800**, Windows scaling 100%.
-6. Phone or iPad on the same Wi-Fi as the PC.
-7. Open the firewall for Node.js once. Start, type `cmd`, **Run as administrator**, then:
+5. Set the output to the LED wall to exactly **2000 x 800**, Windows scaling 100 %.
+6. Remove the firewall block and allow Node.js. Start, type `cmd`, **Run as administrator**:
 
        netsh advfirewall firewall delete rule name="Node.js JavaScript Runtime"
        netsh advfirewall firewall add rule name="Christmas game (Node.js)" dir=in action=allow program="C:\Program Files\nodejs\node.exe" enable=yes profile=any
 
-   The first line removes the block Windows adds if its Node.js pop-up was dismissed.
+   The first line removes the block rules that Windows adds without a word when its Node.js
+   question is dismissed. A block rule wins over every allow rule, so without the first line
+   the sensor stays "offline".
+7. Keep the PC awake. Balls are not keyboard input, so Windows would switch the wall off
+   after a few minutes. In the same window:
+
+       powercfg /change monitor-timeout-ac 0
+       powercfg /change standby-timeout-ac 0
+
+   Switch the screen saver off and pause Windows Update for the event.
 
 ## 2. Start
 
 Double-click **start.bat**. A small server window opens (minimised) and Edge opens full
-screen on the wall (Chrome if it is installed). Press Alt+F4 on the wall to close the browser;
-close the server window to stop the game. Do not start a second copy while one is running
-(if you do, its window says the port is already in use and stops; the first copy keeps working). The first time, Windows Firewall asks about Node.js: tick **Private and Public** and
-allow it. Without that the sensor data and the phone cannot reach the server.
+screen on the wall. Alt+F4 on the wall closes the browser; closing the server window stops
+the game.
 
-The black window prints the addresses for your phone:
+Double-clicking start.bat again is safe: while the server runs it starts no second one. It
+opens the wall browser again if that was closed, and does nothing while the game is showing.
 
-- `http://<pc-address>:8080/remote`  the game remote (start game, next player, prizes, settings)
-- `http://<pc-address>:8080/sensor`  the ball sensor page (set-up and checks)
+**A phone is not needed.** The office Wi-Fi keeps the phone away from the PC (that is the
+Wi-Fi, not the firewall). Either work on the wall PC as described below, or switch on the
+phone's hotspot and join the PC's Wi-Fi to it; the server window then prints the addresses
+to open on the phone (`/remote` and `/sensor`).
 
-The PC has several network ports, so it prints several addresses: try them one by one on the
-phone. If no phone can reach the PC, use `http://localhost:8080/sensor` and
-`http://localhost:8080/remote` in a normal browser window on the PC itself.
+**The picture must fill the wall.** Use the full-screen window that start.bat opens. If the
+game ever runs in a normal Edge window, press **F11** in it. In a window with tabs and an
+address bar the picture is shrunk and has black bars; the wall then says "The picture does
+not fill this window", and a calibration made like that puts hits up to 40 cm beside the
+ball later. Never open the game (`http://localhost:8080`) a second time: every copy plays
+and counts on its own, and the pages say so when it happens.
 
-**On the wall PC, open only `/sensor` and `/remote` in other windows.** Never open
-`http://localhost:8080` or `/calibrate` a second time: every game page counts as "the wall",
-and a calibration accepted while such a window is open can store that window's size, after
-which the sensor page shows a false "picture changed size" alarm. (To look at the set-up page
-by itself, use `http://localhost:8080/calibrate?stay=1`.) If that happened, close the extra
-window and do steps 1 to 3 again with only the wall browser open.
+## 3. The sensor as it is mounted
 
-Always start the wall browser with start.bat. By hand, it needs its own profile folder, or Edge
-hands the address to an Edge that is already running (even in the background) and the
-full-screen and sound options are lost:
+It cannot be moved, so the software is told what is there, and the ball is chosen to suit it.
 
-    node server.js --lidar
-    start "" msedge --kiosk http://localhost:8080 --edge-kiosk-type=fullscreen --autoplay-policy=no-user-gesture-required --no-first-run --user-data-dir="%LOCALAPPDATA%\ChristmasStarChallenge\browser"
+- **Beam distance 11 cm.** A 9 cm ball on the wall ends 2 cm short of the beam. It is seen
+  only in flight, for an instant on the way in and on the way out.
+- **What to expect** (simulated, one sensor, beam at 11 cm):
 
-To run the game with no sensor at all (mouse and remote only): `node server.js`.
+  | Ball | gentle, 5 m/s | ordinary, 10 m/s | hard, 15 m/s |
+  | --- | --- | --- | --- |
+  | 9 cm | 100 % | 69 % | 58 % |
+  | 12 cm | 100 % | 89 % | 79 % |
+  | 14 or 15 cm | 100 % | 100 % | 97 % |
 
-## 3. Mount the sensor
+  With 9 cm balls about one ordinary throw in three is not seen, and no setting changes
+  that. **Balls of 14 cm or more are the cure**; softer balls that bounce less also help.
+- **The sensor is at floor level.** A ball lying on the carpet within about 30 cm of it hides
+  part of the wall. The pages say "Something close to the sensor hides part of the wall"
+  after about five seconds; pick the ball up. Keep the carpet by the sensor clear, and clear
+  the whole foot of the wall before measuring the empty wall.
+- Soft foam balls only, light-coloured and matt: the LEDs on this wall are exposed.
+- A rigid guard in front of the sensor, fixed to the strip or the floor, not to the sensor.
 
-- Bottom centre, on the black strip under the LED, looking up.
-- 15 to 20 cm below the bottom edge of the picture.
-- The laser plane about **three quarters of the ball's diameter** in front of the LED face:
-  **11.5 cm for a 15 cm ball, 9.5 cm for a 12 cm ball**. Closer to the wall is safer than
-  further out. Use a bracket you can adjust.
-- Ball: soft foam, **12 cm or bigger** (15 cm if hard throws must always count). Small
-  tennis-size balls are missed too often.
-- Rigid, with a guard: if a ball knocks it, you must redo the set-up.
-- Leave the loudspeakers where they are once the set-up is done.
+## 4. Set-up from the wall's keyboard
 
-## 4. Set-up on the sensor page (phone)
+With the game showing, press **Ctrl+Alt+S**. The wall shows the set-up page; every screen
+lists its keys. **G** goes back to the game.
 
-Open `/sensor`. The top card must say the sensor is **sending**, about **31 sweeps a second**.
-If it says offline, go to "If something is wrong" below.
+Before the first set-up, enter three things. They can all be set on the sensor page
+(section 5); what you hold can also be set here with the keys T, + and -.
 
-Open **Settings** first and enter the real ball size and the **"Sensor beam distance from the
-wall"** (measure it with a ruler).
+- **Ball size**: 9 cm. **Sensor beam distance from the wall**: 11 cm.
+- **What you hold on the targets**: a tube or bottle held end-on, with its **thickness**.
+  The 9 cm ball cannot be used for the set-up: it does not reach the beam, and the wall
+  says so. Use a stiff tube or a bottle **6 cm thick or more** (7 to 10 cm is comfortable)
+  and at least 14 cm long. A 4 cm tube is too thin for the far targets and is refused.
 
-Then follow the six steps on the page, in order:
+Then, from the menu:
 
-1. **Measure the empty wall.** Everybody off the stage for a few seconds.
-2. **Mark the targets on the wall.** The wall shows numbered rings one at a time. Press the
-   game ball flat on the ring with an open hand from behind and hold still until the ring is
-   full, then take it away. Only one ball near the wall. Keep your body and your other hand back.
-3. **Check the result and save.** Aim for an average error of a few cm and a wall width close
-   to 5.00 m. If one target is marked wrong, redo that target from the phone, then accept.
-4. **Check by touch.** Hold the ball anywhere on the wall: a mark must appear under it.
-5. **Throw test.** Throw 20 balls, the wall counts the ones it saw. Enter 20 on the phone to
-   get the percentage. Try soft and hard throws, centre and corners.
-6. **Quiet check.** Nobody at the wall: the count must stay at zero.
+1. **1: measure the empty wall.** Everybody off the stage for six seconds, no ball on the
+   floor at the foot of the wall.
+2. **2: mark the targets.** The wall shows eight numbered rings, one at a time. Hold the tube
+   **end-on** on the ring: its end flat on the wall, the cross in its middle, the tube
+   pointing straight out, your hand at its far end. Hold still until the ring is full, take
+   it away, walk to the next. Keep your other hand, feet and legs away from the wall.
+   Square matters: 10 degrees off is 2 cm. **S** skips a target, **R** takes one again.
+   If a target is not taken, the wall says why (too thin, not the size entered, a hand in
+   the beam, something lying at the foot of the wall).
+3. **Enter: accept the result.** Aim for an average error of a few cm and a wall width close
+   to 5.00 m. A digit takes that target again. A red result needs **A** twice; read its
+   remark first.
+4. **Touch check** (starts by itself). Hold the tube on the wall: a gold mark must sit under
+   it, in the corners too. The 9 cm ball shows no mark when held on the wall; that is right.
+   **Enter** goes on.
+5. **Throw test.** Throw 20 balls or more, soft and hard, centre and corners. The wall
+   counts the ones it saw and marks where. Type the number thrown and Enter for the
+   percentage. **Q** goes on.
+6. **Quiet check** (one minute from the keyboard). Nobody at the wall: the count must stay
+   at zero. Then **G** for the game.
 
-Use the ball for every target, never a bare hand: a hand puts the whole calibration about
-14 cm off while still showing green.
+Start games with **Space** on the game (N next player, E end, O operator panel, M sound).
+Settings made in the operator panel are kept by the server and come back after a restart.
 
-Then go back to the game from the sensor page and start a game from `/remote`.
+## 5. The sensor page and the remote on the same PC
 
-## 5. What to send back
+For the settings, the plan view of what the sensor sees, recordings and a longer quiet
+check: press the Windows key, start Edge and open `http://localhost:8080/sensor` (the
+remote is `http://localhost:8080/remote`). That is a second Edge beside the full-screen one;
+switch with **Alt+Tab**. The six steps can be run from this page as well, but the targets
+appear on the wall, so on one screen the keyboard way of section 4 is the one that works.
+
+Worth entering on the sensor page, under Settings: "Sensor below the bottom edge" and
+"Sensor from the left edge", measured with a tape. The sensor is fixed, so a set-up that
+puts it somewhere else is off, and the result then says by how much.
+
+## 6. What to send back
 
 On the sensor page, **Record 2 minutes** while you throw balls. The file is saved in
-`lidar-data\recordings\` in this folder. Send that file, the throw-test percentage, the ball
-size and the plane distance. A recording of real throws is the only way to tune the detector
-for your wall.
+`lidar-data\recordings\` in this folder, named after the PC's date and time. Send that file,
+the throw-test percentage, the ball size and how hard the throws were. A recording of real
+throws is the only way to tune the detector for your wall.
 
 ## If something is wrong
 
 | What you see | What to do |
 | --- | --- |
-| Sensor page says offline, 0 sweeps | PavoView or Python still open; firewall did not allow Node.js on this network; adapter address is not 192.168.10.67; cable. |
-| Server window says "Port 8080 is already in use" | The game is already running in another window, or another program uses port 8080. Close it, start again. |
-| Sensor page lists "Sensor input: EADDRINUSE" (the server window says "cannot listen on UDP port 2368") | PavoView or a Python sensor tool holds the sensor port. Close it; the server keeps trying. |
-| Phone cannot open the pages | Run the two firewall lines in step 1.7. Check the phone's Wi-Fi address starts like the PC's (for example both `192.168.2.`). If the PC itself opens `http://<its address>:8080/remote` but the phone cannot, the Wi-Fi blocks devices from seeing each other: use a phone hotspot or your own router. Until then open `http://localhost:8080/sensor` and `/remote` on the PC. |
-| A target will not fill its ring | Hold the ball still and flat on the ring; check the ball size and plane distance in Settings; make sure nothing else is near the wall. |
-| Hits land beside the ball | Redo steps 2 and 3. If the sensor page shows a red "picture changed size" banner, close the wall browser (Alt+F4) and start it again with start.bat; if a second game window on the PC was open during step 3, close it and redo steps 1 to 3. |
-| Throws are missed | Note the percentage, ball size and how hard the throws were, and record 2 minutes. Larger, softer balls and the right plane distance help most. |
-| No sound on the wall | Start the wall browser with start.bat (it allows sound without a click), check Sound is on in the remote. |
-
-Soft foam balls only: the LEDs on this wall are exposed.
+| Sensor page says offline, 0 sweeps | PavoView or Python still open; the firewall block rules (the two lines in 1.6); adapter address is not 192.168.10.67; cable. |
+| Server window says "Port 8080 is already in use" | Another program uses port 8080, or a server of an older build is still running. Close it, start again. (The window closes by itself after 30 seconds.) |
+| Sensor page lists "Sensor input: EADDRINUSE" | PavoView or a Python sensor tool holds the sensor port. Close it; the server keeps trying. |
+| Phone cannot open the pages | The Wi-Fi keeps devices apart. Use the phone's hotspot for the PC, or work on the PC (sections 4 and 5). |
+| Ctrl+Alt+S does nothing | Click once on the game so that it has the keyboard. The server must run with the sensor (start.bat without "nosensor"). The operator panel (key O) has a button "Ball sensor set-up" as well. |
+| The set-up will not start: "does not reach the sensor beam" | That is the 9 cm ball against the 11 cm beam. Press T until the wall says "you hold a tube or bottle", set its thickness with + and -, then 2. |
+| A target will not fill its ring | Read the line on the wall. Too thin: a thicker tube. Wrong size: correct the thickness. Too wide: a hand or arm is in the beam, hold the tube at its far end. Something at the foot of the wall: clear the floor. |
+| "The picture does not fill this window" | F11, or close the browser and use start.bat. |
+| Hits land beside the ball | Red banner "picture changed size" on the sensor page: it says which window size was the full-screen one and what to do. No banner: the tube was not square, or its thickness is entered wrong: do the set-up again. |
+| Throws are missed | With 9 cm balls that is expected for about a third of ordinary throws (section 3). Note the percentage and how hard the throws were, and record 2 minutes. |
+| Throws are missed in one part of the wall | A ball is lying by the sensor: the pages say "Something close to the sensor hides part of the wall". |
+| "The game is open 2 times" | Close the extra tab or window. |
+| The wall goes black after a few minutes | Windows power settings (1.7). |
+| No sound on the wall | Start the wall browser with start.bat (it allows sound without a click), check Sound is on (key M). |

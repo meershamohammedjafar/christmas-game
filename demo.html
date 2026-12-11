@@ -18,6 +18,7 @@ body{background:var(--sky);color:var(--ink);font:16px/1.5 Manrope,system-ui,sans
 [hidden]{display:none!important}
 button{font:inherit;color:inherit;cursor:pointer}
 #stage{position:fixed;left:0;top:0;width:2000px;height:800px;transform-origin:0 0;overflow:hidden;background:linear-gradient(#01030e 0,#0a1846 55%,#27428a 80%,#dfe8fa 90%);touch-action:none;user-select:none;-webkit-user-select:none;cursor:crosshair}
+body.nocursor,body.nocursor *{cursor:none!important}
 #stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 #bg{z-index:0}
 #frame{z-index:1;pointer-events:none}
@@ -465,18 +466,29 @@ const bus={room:null,bc:null,h:{},seen:[],
 /* server mode: the venue's Node server relays messages (SSE in, POST out) and stores prize images */
 const SERVER=!!window.CSC_SERVER;
 function srvSend(t,d){try{fetch('api/send',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({t,d})}).catch(()=>{})}catch(e){}}
-if(SERVER){try{const es=new EventSource('api/events');es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m&&typeof m.t==='string')bus.fire(m.t,m.src==='sensor'&&m.d?{...m.d,landed:true}:m.d)}catch(x){}}; // src 'sensor': the server's own ball sensor saw it
-  es.onopen=()=>bus.fire('_open',{})}catch(e){}} // '_open' is local only: the stream is (re)connected, so it is safe to ask for or push a fresh status
+if(SERVER){let es=null; // the server is told what this page is (role), so it can say whether the game is open on the wall PC, and how often
+  const open=()=>{if(es)return;try{es=new EventSource('api/events?role='+(isRemote?'remote':'wall'));es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m&&typeof m.t==='string')bus.fire(m.t,m.src==='sensor'&&m.d?{...m.d,landed:true}:m.d)}catch(x){}}; // src 'sensor': the server's own ball sensor saw it
+    es.onopen=()=>bus.fire('_open',{})}catch(e){}}; // '_open' is local only: the stream is (re)connected, so it is safe to ask for or push a fresh status
+  open();
+  // A remote in a background tab lets go of its connection: a browser allows six per server over all its tabs, and on a
+  // wall PC that runs everything in one browser the seventh page would otherwise stop working without a word.
+  if(isRemote)document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'){if(es){es.close();es=null}}else open()})}
 if(SERVER&&!isRemote){ // ball sensor (venue server only). The wall has no keyboard, so the server says when to show the set-up page.
   // It is laid over the game in a frame, never opened by leaving this page: the window keeps its exact size and its
   // full-screen state, so a spot calibrated on the set-up page is the same spot on the wall in the game.
   let setup=null,sensor=false;
-  const size=()=>{try{fetch('api/lidar/cmd',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({cmd:'viewport',page:'game',w:innerWidth,h:innerHeight,dpr:window.devicePixelRatio||1})}).catch(()=>{})}catch(e){}};
+  const post=body=>{try{fetch('api/lidar/cmd',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).catch(()=>{})}catch(e){}};
+  // "visible": on one screen the technician switches between this tab and the sensor page; a tab in the background is not laid out again, so its size is only the last known one
+  const size=()=>post({cmd:'viewport',page:'game',w:innerWidth,h:innerHeight,dpr:window.devicePixelRatio||1,visible:document.visibilityState==='visible'});
   bus.on('nav',d=>{const want=d.to==='calibrate';
-    if(want&&!setup){bus.fire('cmd',{c:'end'});setup=document.createElement('iframe');setup.src='calibrate';setup.title='Ball sensor set-up';setup.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;border:0;z-index:2147483000;background:#000';document.body.appendChild(setup)}
-    else if(!want&&setup){setup.remove();setup=null}});
+    if(want&&!setup){bus.fire('cmd',{c:'end'});setup=document.createElement('iframe');setup.src='calibrate';setup.title='Ball sensor set-up';setup.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;border:0;z-index:2147483000;background:#000';
+      setup.onload=()=>{try{setup.contentWindow.focus()}catch(e){}}; // the set-up page has keys of its own (legend on the wall)
+      document.body.appendChild(setup)}
+    else if(!want&&setup){setup.remove();setup=null;try{window.focus()}catch(e){}}});
   // the server compares the size the game is drawn at with the size the wall was calibrated at, and warns the technician when they differ
-  bus.on('lidar',()=>{if(!sensor){sensor=true;size();addEventListener('resize',size)}});bus.on('_open',()=>{if(sensor)size()})}
+  bus.on('lidar',()=>{if(!sensor){sensor=true;size();addEventListener('resize',size);document.addEventListener('visibilitychange',size)}});bus.on('_open',()=>{if(sensor)size()});
+  // for the keyboard: is the set-up page up (then every key belongs to it), and the way to open it without a phone
+  window.cscSetup=()=>setup;window.cscSetupOpen=()=>post({cmd:'nav',to:'calibrate'})}
 try{bus.bc=new BroadcastChannel('csc-demo');bus.bc.onmessage=e=>{const m=e.data;if(m&&typeof m.t==='string')bus.fire(m.t,m.d)}}catch(e){}
 let assets=null;const roomReady=[];
 const useCap=n=>{try{return window.claude&&window.claude.use?Promise.resolve(window.claude.use(n)).catch(()=>null):Promise.resolve(null)}catch(e){return Promise.resolve(null)}};
@@ -1095,6 +1107,7 @@ function tick(){
 let lastKey='';
 function pushStatus(force){
   const st={state:G.state,score:G.score,n:G.n,left:Math.max(0,Math.ceil(G.left)),games:stats.games,wins:stats.wins,smalls:stats.smalls};
+  if(SERVER&&document.hidden)st.hidden=true; // a tab in the background on the wall PC: nobody sees this game, and its clock is not drawn
   const key=JSON.stringify(st)+JSON.stringify(cfg);if(!force&&key===lastKey)return;lastKey=key;
   try{bus.bc&&bus.bc.postMessage({t:'status',d:{st,cfg}})}catch(e){}
   if(bus.room)bus.room.presence({role:'screen',st,cfg}).catch(()=>{});
@@ -1114,7 +1127,8 @@ function refreshStats(){rollDay();$('#sGames').textContent=stats.games;$('#sWins
 function refreshThumb(){for(const [k,sfx] of PK){const th=$('#pThumb'+sfx),src=prizeSrc(k);if(src){const i=document.createElement('img');i.alt='Prize';i.src=src;th.replaceChildren(i)}else th.textContent='No image'}}
 const NOTE={'':['Shown when Santa opens the box.','Saved on the server, so the phone remote sees it too.','Saved with the artifact, so the phone remote sees it too.'],'2':['Shown when the small gift box opens.','Saved on the server, so the phone remote sees it too.','Saved with the artifact, so the phone remote sees it too.']};
 function panelAssetsNote(){for(const [,sfx] of PK)$('#pPrizeNote'+sfx).textContent=NOTE[sfx][0]+' '+(SERVER?NOTE[sfx][1]:assets?NOTE[sfx][2]:'Without edit access the image stays on this screen until reload.')}
-bus.on('cmd',d=>{const c=d.c;if(c==='start')startGame();else if(c==='next'||c==='end')toIdle();else if(c==='reveal')previewReveal(false);else if(c==='reveal2')previewReveal(true);
+bus.on('cmd',d=>{const c=d.c;if(c==='start'){if(!(window.cscSetup&&window.cscSetup()))startGame()} // not under the set-up page, where nobody would see it
+  else if(c==='next'||c==='end')toIdle();else if(c==='reveal')previewReveal(false);else if(c==='reveal2')previewReveal(true);
   else if(c==='hit'&&typeof d.x==='number'&&typeof d.y==='number')onImpact(clamp(d.x,0,1)*W,clamp(d.y,0,1)*H,d.landed===true)});
 bus.on('cfg',d=>{if(d.patch&&typeof d.patch==='object'&&!Array.isArray(d.patch))applyCfg({...cfg,...d.patch},true)});
 bus.on('hello',()=>pushStatus(true));bus.on('_open',()=>pushStatus(true));
@@ -1130,16 +1144,38 @@ $('#bStart').onclick=()=>startGame();$('#pStart').onclick=()=>{togglePanel(false
 $('#bNext').onclick=toIdle;$('#pNext').onclick=()=>{togglePanel(false);toIdle()};$('#pEnd').onclick=()=>{togglePanel(false);toIdle()};
 $('#pReveal').onclick=()=>{togglePanel(false);previewReveal(false)};$('#pReveal2').onclick=()=>{togglePanel(false);previewReveal(true)};
 $('#bPanel').onclick=()=>togglePanel(!$('#panel').classList.contains('open'));$('#pClose').onclick=()=>togglePanel(false);
-$('#bSound').onclick=()=>{A.unlock();applyCfg({...cfg,sound:!cfg.sound})};
+// Venue server: a change made here on the wall goes to the server too, which keeps it in a file and hands it back when
+// the wall browser has forgotten its storage (Edge in kiosk mode forgets it every time it closes). Changes are gathered
+// for a moment (a dragged slider) and carry an id, so the server's echo of them is not applied a second time.
+const tellServer=(()=>{let pend={},timer=0;return patch=>{if(!SERVER)return;Object.assign(pend,patch);clearTimeout(timer);
+  timer=setTimeout(()=>{const p=pend;pend={};const id=Math.random().toString(36).slice(2,10)+performance.now().toString(36);bus.seen.push(id);if(bus.seen.length>100)bus.seen.shift();srvSend('cfg',{patch:p,id})},200)}})();
+$('#bSound').onclick=()=>{A.unlock();applyCfg({...cfg,sound:!cfg.sound});tellServer({sound:cfg.sound})};
 $('#bFull').onclick=()=>{try{const d=document;if(d.fullscreenElement)d.exitFullscreen().catch(()=>{});else (d.documentElement.requestFullscreen?d.documentElement.requestFullscreen():Promise.reject()).catch(()=>{$('#bFull').textContent='Full screen blocked'})}catch(e){}};
-buildForm($('#pForm'),'p-',patch=>applyCfg({...cfg,...patch}));
+if(window.CSC_LIDAR){ // With the ball sensor the picture must keep one size. The page's own full screen ends whenever another tab or window
+  // comes to the front, and the calibration is then off; the browser's full screen (F11) and start.bat's kiosk window stay.
+  const b=$('#bFull'),say=t=>{b.textContent=t};say('Full screen: F11');b.onclick=()=>{say('Press F11 on the keyboard');setTimeout(()=>say('Full screen: F11'),4000)};
+  const s=document.createElement('button');s.className='pbtn';s.style.gridColumn='1/-1';s.textContent='Ball sensor set-up (Ctrl+Alt+S)';s.onclick=()=>{togglePanel(false);window.cscSetupOpen&&window.cscSetupOpen()};$('#pEnd').after(s)}
+buildForm($('#pForm'),'p-',patch=>{applyCfg({...cfg,...patch});tellServer(patch)});
 for(const [k,sfx] of PK){
   const drop=()=>{if(prizeLocal[k]){try{URL.revokeObjectURL(prizeLocal[k])}catch(x){}}prizeLocal[k]=''};
   $('#pFile'+sfx).addEventListener('change',async e=>{const f=e.target.files&&e.target.files[0];e.target.value='';if(!f)return;
     drop();prizeLocal[k]=URL.createObjectURL(f);refreshThumb();
-    if(canUpload()){const note=$('#pPrizeNote'+sfx);note.textContent='Uploading';try{const id=await uploadImage(f);drop();applyCfg({...cfg,[k]:id});panelAssetsNote()}catch(err){note.textContent='Upload failed, so the image is on this screen only until reload.'}}});
-  $('#pClear'+sfx).onclick=()=>{drop();applyCfg({...cfg,[k]:''})}}
-addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('input,select,textarea'))return;const k=e.key.toLowerCase();
+    if(canUpload()){const note=$('#pPrizeNote'+sfx);note.textContent='Uploading';try{const id=await uploadImage(f);drop();applyCfg({...cfg,[k]:id});tellServer({[k]:id});panelAssetsNote()}catch(err){note.textContent='Upload failed, so the image is on this screen only until reload.'}}});
+  $('#pClear'+sfx).onclick=()=>{drop();applyCfg({...cfg,[k]:''});tellServer({[k]:''})}}
+// a list in the panel gives the keyboard back once a choice is made, so Space, N and O work again without a click on the picture
+$('#panel').addEventListener('change',e=>{if(e.target.tagName==='SELECT')e.target.blur()});
+addEventListener('keydown',e=>{
+  // The ball sensor's set-up page lies over the game: every key belongs to it (its legend is on the wall), none to the game underneath.
+  const su=window.cscSetup&&window.cscSetup();if(su){try{const w=su.contentWindow;if(w&&w.cscKey)w.cscKey(e)}catch(x){}return}
+  // Ctrl+Alt+S opens that set-up from the wall PC's keyboard. Three keys at once, so no stray key press during a game does it.
+  if(window.CSC_LIDAR&&e.ctrlKey&&e.altKey&&e.code==='KeyS'){e.preventDefault();if(!e.repeat)window.cscSetupOpen();return}
+  const k=e.key.toLowerCase();
+  // Escape always closes the panel, from inside a field too.
+  if(k==='escape'){const a=document.activeElement;if(a&&a!==document.body&&a.blur)a.blur();togglePanel(false);return}
+  // A text field or a list keeps every key. A slider or a tick box keeps only its own (arrows; Space), so the game keys still work after one was used.
+  const f=e.target.closest&&e.target.closest('input,select,textarea');
+  if(f){const kind=f.tagName==='INPUT'?f.type:'';if(kind!=='range'&&kind!=='checkbox')return;
+    if(kind==='range'?/^(arrow|home|end|page)/.test(k):k===' ')return;if(f.blur)f.blur()}
   if(k===' '||k==='enter'){e.preventDefault();startGame()}else if(k==='n'||k==='e')toIdle();else if(k==='o')togglePanel(!$('#panel').classList.contains('open'));else if(k==='m')$('#bSound').click();else if(k==='f')$('#bFull').click();else if(k==='escape')togglePanel(false)});
 let rz=0;addEventListener('resize',()=>{cancelAnimationFrame(rz);rz=requestAnimationFrame(()=>{resize();if(G.attract)G.attract.x=W/2})});
 // the canvas title and "+1" use Cinzel: redraw them once the web font has arrived. The font stylesheet loads
@@ -1149,6 +1185,14 @@ const cscFontsIn=()=>{try{document.fonts&&document.fonts.load('800 100px Cinzel'
 window.cscFontsIn=cscFontsIn;cscFontsIn();
 setTimeout(()=>{const l=document.getElementById('cscFonts');if(l&&l.media==='print'){l.media='all';l.addEventListener('load',cscFontsIn);cscFontsIn()}},3000);
 resize();applyCfg(cfg);panelAssetsNote();refreshStats();toIdle();requestAnimationFrame(frame);
+if(SERVER){
+  // The wall is this PC's display: a pointer left on the picture goes away after three seconds without movement.
+  let ct=0;const wake=()=>{document.body.classList.remove('nocursor');clearTimeout(ct);ct=setTimeout(()=>document.body.classList.add('nocursor'),3000)};
+  addEventListener('mousemove',wake);addEventListener('mousedown',wake);wake();
+  // Balls are not keyboard or mouse input, so Windows would switch the display off in the middle of a game: ask it not to.
+  // (Not every browser grants this. The power settings of the PC are the first line of defence, see FIRST-TEST.md.)
+  const awake=()=>{try{if(navigator.wakeLock&&document.visibilityState==='visible')navigator.wakeLock.request('screen').catch(()=>{})}catch(e){}};
+  awake();document.addEventListener('visibilitychange',()=>{awake();pushStatus(true)})}
 }
 
 /* =================================================================== */
@@ -1159,7 +1203,7 @@ function runRemote(){
   const NAMES={idle:'Waiting for the next player',countdown:'Get ready',play:'Game in play',finish:'Last star hit',win:'All stars hit!',reveal:'Santa is revealing the prize',small:'One star short: small prize',reveal2:'Small prize is being revealed',timeup:'Time’s up'};
   function showStatus(d){if(!d||!d.st)return;const st=d.st,n=clamp(Number(st.n)||5,3,7),sc=clamp(Number(st.score)||0,0,n),left=Math.max(0,Number(st.left)||0),s=String(st.state);
     $('#rState').textContent=NAMES[s]||'Connected';
-    $('#rDetail').textContent=s==='play'?`${sc} of ${n} stars, ${left} s left`:s==='timeup'?`Finished with ${sc} of ${n} stars`:s==='reveal'?'Hand over the gift, then press Next player':s==='reveal2'||s==='small'?'Hand over the small prize, then press Next player':s==='idle'?'Press Start game when the player is at the line':'';
+    $('#rDetail').textContent=st.hidden?'The game is behind another tab or window on the wall PC, so nobody sees it. Bring it to the front (on the wall PC itself: switch to its tab, then start with Space).':s==='play'?`${sc} of ${n} stars, ${left} s left`:s==='timeup'?`Finished with ${sc} of ${n} stars`:s==='reveal'?'Hand over the gift, then press Next player':s==='reveal2'||s==='small'?'Hand over the small prize, then press Next player':s==='idle'?'Press Start game when the player is at the line':'';
     $('#rSlots').innerHTML=Array.from({length:n},(_,i)=>`<i class="${i<sc?'on':''}"></i>`).join('');
     $('#rGames').textContent=Number(st.games)||0;$('#rWins').textContent=Number(st.wins)||0;$('#rSmalls').textContent=Number(st.smalls)||0;
     $('#rStart').disabled=s==='countdown'||s==='play'||s==='finish';
@@ -1190,8 +1234,8 @@ function runRemote(){
     const p=document.createElement('p');p.className='note';p.hidden=true;p.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px';p.innerHTML='<span class="pill" style="white-space:normal;border-radius:14px"></span><a href="sensor" style="color:var(--gold)">Sensor page</a>';$('#rSlots').after(p);
     const pill=p.firstChild;let stale=0;
     bus.on('lidar',d=>{if(!d.enabled)return;clearTimeout(stale);stale=setTimeout(()=>{pill.className='pill';pill.textContent='Ball sensor: no news'},5000);
-      const busy=d.capture||['calibrate','verify','test','quiet'].includes(d.mode),blocked=(d.obstructions||[]).some(o=>!o.absorbed),moved=d.wall&&d.wall.changed;
-      const [t,c]=d.noData?['offline','bad']:busy?['being set up','']:!d.calibrated?['not calibrated','bad']:moved?['the wall picture changed size','bad']:blocked?['blocked by an object on the wall','bad']:d.detecting?['working','ok']:['not ready','bad'];
+      const busy=d.capture||['calibrate','verify','test','quiet'].includes(d.mode),blocked=(d.obstructions||[]).some(o=>!o.absorbed),moved=d.wall&&d.wall.changed,twice=d.wall&&d.wall.open>1,bars=d.wall&&d.wall.bars;
+      const [t,c]=d.noData?['offline','bad']:busy?['being set up','']:!d.calibrated?['not calibrated','bad']:moved?['the wall picture changed size','bad']:twice?['the game is open '+d.wall.open+' times on the wall PC: close the extra one','bad']:bars?['the wall browser is not full screen','bad']:blocked?['blocked by an object on the wall','bad']:d.hidden?['part of the wall is hidden: look for a ball lying by the sensor','bad']:d.detecting?['working','ok']:['not ready','bad'];
       p.hidden=false;pill.className='pill'+(c?' '+c:'');pill.textContent='Ball sensor: '+t})}
   bus.on('_open',()=>bus.emit('hello',{}));
   bus.emit('hello',{});

@@ -307,7 +307,7 @@ function solve(points, options) {
   const widthOff = Math.abs(widthM / o.wallWidth - 1);
   add('width', widthOff <= 0.015 ? 'green' : widthOff <= 0.04 ? 'amber' : 'red',
     'Measured wall width ' + widthM.toFixed(2) + ' m (setting: ' + Number(o.wallWidth).toFixed(2) + ' m)' +
-    (widthOff > 0.015 ? '. If the measured value is the real width enter it in the settings, otherwise check the display scaling.' : ''));
+    (widthOff > 0.015 ? '. If the measured value is the real width of the picture, enter it in the settings. Otherwise: is "Size of what you hold on the targets" right, and does the picture fill the wall (full screen, display scaling)?' : ''));
   const where = side === 'bottom' ? sensor.belowBottomM.toFixed(2) + ' m below the bottom edge'
     : side === 'top' ? sensor.aboveTopM.toFixed(2) + ' m above the top edge'
       : side === 'inside' ? 'inside the picture' : sensor.outsideM.toFixed(2) + ' m beyond the ' + side + ' edge';
@@ -319,12 +319,14 @@ function solve(points, options) {
       ' m) do not have the shape of the ' + o.stageW + ' x ' + o.stageH + ' stage: the picture is stretched, or a setting is wrong.');
   }
   if (stretch && stretch.warn) {
-    add('stretch', 'amber', 'Vertical stretch ' + ((stretch.value - 1) * 100).toFixed(1) +
-      '%: the wall is not showing the stage with square pixels, or the probe was held differently on the two rows.');
+    // The likely cause first: a probe that leans is seen up to planeOffset x tan(angle) away
+    // from the ring, and it leans the other way on the upper row than on the lower one.
+    add('stretch', 'amber', 'The rows of targets measure ' + Math.abs((stretch.value - 1) * 100).toFixed(1) + '% ' + (stretch.value > 1 ? 'closer together' : 'further apart') +
+      ' than they should: the probe was not held square to the wall on one of the rows (redo that row), or the wall does not show the picture with square pixels.');
   }
   if (flagged >= 0) add('outlier', 'red', 'Target ' + (flagged + 1) + ' does not agree with the others: redo it.');
   else if (inconsistent) add('outlier', 'red', 'The points do not agree with each other (scatter ' + sdCm.toFixed(1) + ' cm). Add or redo targets.');
-  if (useAffine) add('model', 'amber', 'Affine fit chosen: the wall does not show square pixels. Better fixed at the display.');
+  if (useAffine) add('model', 'amber', 'The fit allows for a stretched picture ("Allow for a stretched picture" is on). If the picture is not really stretched, a probe held differently on the two rows makes this fit worse: switch the setting off.');
   const level = checks.some((c) => c.level === 'red') ? 'red' : checks.some((c) => c.level === 'amber') ? 'amber' : 'green';
 
   return {

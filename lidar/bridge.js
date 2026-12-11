@@ -64,8 +64,12 @@ const SETTINGS = {
   wallHeight: [2, 0.5, 20],         // real height of the picture, metres
   wallBottom: [0.4, 0, 3],          // bottom edge of the picture above the floor the technician stands on, metres
   reachHeight: [1.8, 0.8, 4],       // how high above the floor the technician can press the probe
-  probe: ['ball', 'hand'],          // what is held on the calibration targets
+  probe: ['ball', 'tube', 'hand'],  // what is held on the calibration targets: the game ball, a tube or
+                                    // bottle held end-on (for when the ball does not reach the beam), a fist
   probeDiameter: [null, 0.03, 0.5, 'nullable'],   // null = the ball diameter
+  sensorBelow: [null, 0, 3, 'nullable'],          // taped: sensor below the picture's bottom edge, metres (null = not measured)
+  sensorFromLeft: [null, -2, 52, 'nullable'],     // taped: sensor from the picture's left edge, metres (null = not measured)
+  stretchFit: false,                // let the calibration fit a stretched picture (affine); off: a tilted probe looks the same
   dwellTime: [1.0, 0.3, 5],
   backgroundSeconds: [3, 1, 30],
   backgroundDelay: [3, 0, 30],
@@ -80,6 +84,8 @@ const NO_DATA_HINTS = [
   'Wireshark shows 126-byte packets going to another port: set the destination port back to 2368 in PavoView.',
 ];
 
+const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
 function defaults() {
   const out = {};
   for (const key of Object.keys(SETTINGS)) {
@@ -91,8 +97,9 @@ function defaults() {
 
 // One value checked against its spec. Returns { ok, value }.
 function checkSetting(key, value) {
+  // Own keys only: "constructor" or "toString" are not settings.
+  if (!own(SETTINGS, key)) return { ok: false };
   const spec = SETTINGS[key];
-  if (spec === undefined) return { ok: false };
   if (typeof spec === 'boolean') return typeof value === 'boolean' ? { ok: true, value } : { ok: false };
   if (typeof spec[0] === 'string') return spec.includes(value) ? { ok: true, value } : { ok: false };
   if (value === null) return spec[3] === 'nullable' ? { ok: true, value: null } : { ok: false };
@@ -110,21 +117,57 @@ function parseFile(file) {
   try { return { data: JSON.parse(text.replace(/^﻿/, '')), missing: false }; } catch (e) { return { data: null, missing: false }; }
 }
 
-// problems: an array that gets a line when the file exists but cannot be read, or when an
-// older copy (.tmp left by an interrupted save, .bak kept by the last save) had to be used.
-function readJson(file, problems) {
-  const main = parseFile(file);
-  if (main.data && typeof main.data === 'object') return main.data;
+function modified(file) {
+  try { return fs.statSync(file).mtimeMs; } catch (e) { return 0; }
+}
+function dateOf(file) {
+  const ms = modified(file);
+  if (!ms) return '';
+  try { return new Date(ms).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); } catch (e) { return ''; }
+}
+
+// problems: an array that gets a line (text starting with the file name) when the file exists
+// but cannot be used, or when another copy had to be used: the .tmp of a save whose last step
+// was refused or interrupted, or the .bak kept by the last save.
+// valid: an optional test of the content's shape; a file that fails it counts as unusable.
+function readJson(file, problems, valid) {
+  const good = (r) => !!(r.data && typeof r.data === 'object' && (!valid || valid(r.data)));
   const name = path.basename(file);
-  for (const alt of [file + '.tmp', file + '.bak']) {
-    const r = parseFile(alt);
-    if (r.data && typeof r.data === 'object') {
-      if (problems) problems.push(name + (main.missing ? ' was missing' : ' could not be read') + ': the copy in ' + path.basename(alt) + ' was used instead. Check that it is the latest one.');
-      return r.data;
+  const main = parseFile(file), tmp = parseFile(file + '.tmp');
+  // A complete .tmp that is newer than the main file is a save that was written but could not
+  // replace the file (on Windows a virus scanner or the indexer can hold it for a moment). It
+  // is the newest data: use it, and try once more to put it in place.
+  if (good(tmp) && (!good(main) || modified(file + '.tmp') > modified(file))) {
+    let placed = false;
+    try { if (good(main)) fs.copyFileSync(file, file + '.bak'); fs.renameSync(file + '.tmp', file); placed = true; } catch (e) { /* the next save tries again */ }
+    if (problems) problems.push(name + ': the last save had not been finished, so the newer copy in ' + name + '.tmp was used' + (placed ? ' and put in its place.' : '.'));
+    return tmp.data;
+  }
+  if (good(main)) return main.data;
+  const what = main.missing ? ' was missing' : main.data ? ' does not hold what this program expects' : ' could not be read';
+  const bak = parseFile(file + '.bak');
+  if (good(bak)) {
+    const date = dateOf(file + '.bak');
+    if (problems) problems.push(name + what + ': the copy in ' + name + '.bak' + (date ? ' (from ' + date + ')' : '') + ' was used instead. That is the save before the last one: check that it is still right.');
+    return bak.data;
+  }
+  if (!main.missing && problems) problems.push(name + what + ' (damaged file?): it was ignored and the sensor started without it.');
+  return null;
+}
+
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (e) { const end = Date.now() + ms; while (Date.now() < end) { /* wait */ } }
+}
+
+// Replace a file by another. On Windows this can be refused for a moment while a virus scanner
+// or the search indexer has the old file open: try a few times over about a second.
+function renameOver(from, to) {
+  for (let i = 0; ; i++) {
+    try { return fs.renameSync(from, to); } catch (e) {
+      if (i >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      sleepSync(60 * (i + 1));
     }
   }
-  if (!main.missing && problems) problems.push(name + ' could not be read (damaged file?): it was ignored and the sensor started without it.');
-  return null;
 }
 
 // Write through a temporary file that is flushed to disk before it replaces the old one, so a
@@ -140,8 +183,33 @@ function writeJson(file, data) {
     fs.closeSync(fd);
   }
   try { fs.copyFileSync(file, file + '.bak'); } catch (e) { /* no earlier file */ }
-  fs.renameSync(tmp, file);
+  renameOver(tmp, file);
 }
+
+// A stored fit the detector can use: six finite numbers that can be inverted.
+function usableFit(f) {
+  return !!(f && typeof f === 'object' && Array.isArray(f.matrix) && f.matrix.length === 6 && f.matrix.every(Number.isFinite) &&
+    Math.abs(f.matrix[0] * f.matrix[4] - f.matrix[1] * f.matrix[3]) > 1e-12);
+}
+const sensorsObject = (d) => !!(d.sensors && typeof d.sensors === 'object' && !Array.isArray(d.sensors));
+
+// The picture is drawn as large as fits the browser window, in the stage's shape. When the
+// window has another shape (a normal window with tabs and an address bar, not full screen)
+// the picture is smaller than the window and black bars fill the rest. Returns null when the
+// picture fills the window, otherwise how much narrower (kW) or lower (kH) it is drawn.
+function letterbox(vp) {
+  if (!vp || !(vp.w > 0 && vp.h > 0)) return null;
+  const k = (vp.h / calib.STAGE_H) / (vp.w / calib.STAGE_W);
+  if (Math.abs(k - 1) <= 0.01) return null;
+  return { kW: Math.min(1, k), kH: Math.min(1, 1 / k), pictureW: Math.round(vp.w * Math.min(1, k)), pictureH: Math.round(vp.h * Math.min(1, 1 / k)) };
+}
+// Two reported window sizes, compared in device pixels: zooming a page changes its size in
+// page units but not the picture on the wall.
+function sizeDiffers(a, b) {
+  const ka = a.dpr > 0 ? a.dpr : 1, kb = b.dpr > 0 ? b.dpr : 1, tol = 2 * Math.max(ka, kb) + 0.5;
+  return Math.abs(a.w * ka - b.w * kb) > tol || Math.abs(a.h * ka - b.h * kb) > tol;
+}
+const sizeText = (v) => v.w + ' x ' + v.h;
 
 // Settings files written before SETTINGS_VERSION held every setting, defaults included, so an
 // old checkout's defaults stayed pinned. These were the defaults then that have changed since.
@@ -172,7 +240,12 @@ class Dwell {
   constructor() { this.tracks = []; }
   reset() { this.tracks = []; }
   update(clusters, t, stepRad) {
-    for (const tr of this.tracks) { tr.hit = false; tr.scans++; tr.missed++; }
+    // flags: seen (1) or missed (0) for each of the last 90 scans; seen = how many 1s it holds.
+    for (const tr of this.tracks) {
+      tr.hit = false; tr.scans++; tr.missed++;
+      tr.flags.push(0);
+      if (tr.flags.length > 90) tr.seen -= tr.flags.shift();
+    }
     for (const c of clusters) {
       let best = null, bd = 0.10;
       for (const tr of this.tracks) {
@@ -181,7 +254,7 @@ class Dwell {
       }
       if (!best) {
         this.tracks.push({ xs: [c.x], ys: [c.y], mx: c.x, my: c.y, first: t, since: t, last: t, scans: 1,
-          hit: true, missed: 0, restarts: 0, range: c.range, width: c.width, spread: 0 });
+          flags: [1], seen: 1, hit: true, missed: 0, restarts: 0, range: c.range, width: c.width, spread: 0 });
         continue;
       }
       // The same beams hit a held probe every scan, so the estimate jumps by part of a beam
@@ -189,12 +262,14 @@ class Dwell {
       const tol = Math.max(0.03, 0.8 * stepRad * c.range);
       if (bd > tol) {
         best.xs = [c.x]; best.ys = [c.y]; best.since = t; best.scans = 1; best.restarts++; best.spread = 0;
+        best.flags = [1]; best.seen = 1;
       } else {
         best.xs.push(c.x); best.ys.push(c.y);
-        // Keep the last 90 positions; the scan count drops with them, so the share of scans
-        // that saw the probe (xs.length / scans) stays a share of the same window.
-        if (best.xs.length > 90) { best.xs.shift(); best.ys.shift(); best.scans--; }
+        // Keep the last 90 positions. The share of scans that saw the probe comes from the
+        // flags, a window of the last 90 scans, so misses of long ago stop counting.
+        if (best.xs.length > 90) { best.xs.shift(); best.ys.shift(); }
         if (bd > best.spread) best.spread = bd;
+        if (!best.flags[best.flags.length - 1]) { best.flags[best.flags.length - 1] = 1; best.seen++; }
       }
       best.mx = median(best.xs); best.my = median(best.ys);
       best.last = t; best.hit = true; best.missed = 0; best.range = c.range; best.width = c.width;
@@ -203,6 +278,17 @@ class Dwell {
     this.tracks = this.tracks.filter((tr) => tr.missed < 3);
   }
 }
+// Share of the last 90 scans (or of all, when there were fewer) in which a track was seen.
+const seenShare = (tr) => tr.seen / tr.flags.length;
+
+// Until a first fit exists nothing tells where the probe should be, except this: a target is
+// never level with the sensor. Whatever sits less than this far in front of the line through
+// the sensor (a ball on the carpet beside a floor-level sensor, the tip of a shoe) is not
+// taken for the probe on the first two targets.
+const FLOOR_BAND = 0.15;
+// Something that was taken for the probe and then did not move at all for this long after
+// "take it off the wall" is lying or leaning there.
+const LYING_AFTER = 10;
 
 class Bridge extends EventEmitter {
   // options:
@@ -239,10 +325,18 @@ class Bridge extends EventEmitter {
         if (c.ok) this.settings[key] = c.value;
       }
     }
-    const cal = readJson(this.files.calibration, this.fileProblems);
-    this.calibration = cal && cal.sensors && typeof cal.sensors === 'object' ? cal : { version: 1, sensors: {} };
-    const bgs = readJson(this.files.background, this.fileProblems);
-    this.backgrounds = bgs && bgs.sensors && typeof bgs.sensors === 'object' ? bgs : { version: 1, sensors: {} };
+    const cal = readJson(this.files.calibration, this.fileProblems, sensorsObject);
+    this.calibration = cal || { version: 1, sensors: {} };
+    // An entry without a usable fit (a hand-edited or damaged file) would break every page
+    // that asks for the status: leave it out and say so.
+    for (const id of Object.keys(this.calibration.sensors)) {
+      const c = this.calibration.sensors[id];
+      if (c && typeof c === 'object' && usableFit(c.fit)) continue;
+      delete this.calibration.sensors[id];
+      this.fileProblems.push('calibration.json: the entry for sensor ' + id + ' holds no usable calibration and was ignored. Calibrate again (step 2).');
+    }
+    const bgs = readJson(this.files.background, this.fileProblems, sensorsObject);
+    this.backgrounds = bgs || { version: 1, sensors: {} };
 
     this.sensors = new Map();
     this.merger = new detect.HitMerger(this.settings);
@@ -266,6 +360,11 @@ class Bridge extends EventEmitter {
     this.hits = { total: 0, last: null };
     this.latency = [];
     this.viewports = { game: null, calibrate: null };
+    this.viewportAt = { game: -1, calibrate: -1 };   // when each was last reported (bridge clock)
+    this.wallVisible = null;        // what the game page last said about itself: shown or in the background
+    this.pages = null;              // how many game and set-up pages are connected; null = not known (no server)
+    this.hidden = null;             // part of the wall hidden behind something right now: { percent, dark }
+    this._hiddenAt = -1;
     this.lastActivity = 0;
 
     this._holder = pavo.createPacket();
@@ -438,17 +537,24 @@ class Bridge extends EventEmitter {
       rec: null,
       live: [],
       planAt: -1,
+      shadow: new detect.Shadow(),
+      shaded: null,                 // { key, fraction }: wall hidden by something in the stored background
     };
     const bg = detect.Background.fromJSON(this.backgrounds.sensors[id]);
     if (bg) { s.bg = bg; s.det.setBackground(bg); }
-    const cal = this.calibration.sensors[id];
-    if (cal && cal.fit && cal.fit.matrix) s.det.setTransform(cal.fit);
+    const cal = own(this.calibration.sensors, id) ? this.calibration.sensors[id] : null;
+    if (cal && usableFit(cal.fit)) s.det.setTransform(cal.fit);
     this.sensors.set(id, s);
     if (this.capture && this.capture.phase === 'capture') { s.cap = new detect.Background(); s.cap.begin(); }
     return s;
   }
 
-  _calibrated(s) { return !!(this.calibration.sensors[s.id] && this.calibration.sensors[s.id].fit); }
+  _cal(id) { return own(this.calibration.sensors, id) ? this.calibration.sensors[id] : null; }
+
+  _calibrated(s) { const c = this._cal(s.id); return !!(c && c.fit); }
+
+  // Told by the server: how many pages of each kind hold an event stream right now.
+  setPages(counts) { this.pages = counts ? { wall: counts.wall | 0, setup: counts.setup | 0, other: counts.other | 0 } : null; this._statusAt = -1; }
 
   _ready(s) { return this._calibrated(s) && s.bg && s.bg.ready && !s.mismatch && s.det.tf; }
 
@@ -544,6 +650,10 @@ class Bridge extends EventEmitter {
       this._candidates(result.candidates, now);
     }
     if (this._detecting()) this._apply(this.merger.tick(scan.stamp), now);
+    // What stays in front of the wall hides the wall behind it, whether it counts as a ball
+    // or lies outside the picture (a ball on the carpet beside a floor-level sensor).
+    if (!this.capture && !this.session && s.bg && s.bg.ready && !s.mismatch) s.shadow.add(scan, s.det);
+    else s.shadow.reset();
 
     if (now - s.planAt >= PLAN_PERIOD) {
       s.planAt = now;
@@ -649,7 +759,23 @@ class Bridge extends EventEmitter {
           blobs.push({ sensor: s.id, x: r3(c.u / calib.STAGE_W), y: r3(c.v / calib.STAGE_H), widthM: r3(c.width), points: c.n, kind: c.kind });
         }
       }
+      // A touch check that is being used is not a forgotten session.
+      if (blobs.length) this.lastActivity = now;
       this._send('lidar.live', { mode: this.mode, blobs });
+    }
+    if (now - this._hiddenAt >= 1) {
+      this._hiddenAt = now;
+      let worst = null;
+      for (const s of this.sensors.values()) {
+        // Only while balls are being watched for: during the touch check the technician holds
+        // things on the wall on purpose.
+        if (!this._online(s) || !this._ready(s) || !this._detecting()) continue;
+        const h = s.shadow.hidden(s.det);
+        if (h && (!worst || h.fraction > worst.fraction)) worst = h;
+      }
+      // With two sensors one may see behind what blocks the other; the smaller figure would
+      // be the truth then. One sensor is the tested path, so the larger one is reported.
+      this.hidden = worst && worst.fraction >= 0.02 ? { percent: Math.round(worst.fraction * 100), dark: worst.dark } : null;
     }
     if (this.session || this.capture ? (this._calDirty || now - this._calAt >= CAL_PERIOD) : this._calDirty) {
       this._calDirty = false; this._calAt = now;
@@ -729,8 +855,13 @@ class Bridge extends EventEmitter {
     try {
       writeJson(this.files[name], data);
       if (this.lastError && this.lastError.startsWith(what)) this.lastError = null;
+      // A fresh file is in place: remarks about the old one no longer apply.
+      const base = path.basename(this.files[name]);
+      this.fileProblems = this.fileProblems.filter((text) => !text.startsWith(base));
+      return true;
     } catch (e) {
       this.lastError = what + e.message;
+      return false;
     }
   }
 
@@ -740,7 +871,7 @@ class Bridge extends EventEmitter {
     const def = defaults();
     const out = { version: SETTINGS_VERSION };
     for (const key of Object.keys(this.settings)) if (this.settings[key] !== def[key]) out[key] = this.settings[key];
-    this._save('settings', out);
+    return this._save('settings', out);
   }
 
   // ------------------------------------------------------------------------------------
@@ -751,13 +882,98 @@ class Bridge extends EventEmitter {
     return { type: s.probe, diameter: s.probeDiameter === null ? s.ballDiameter : s.probeDiameter };
   }
 
+  // The angle between two beams, radians, as the sensor sends them now (0.48 degrees as delivered).
+  _stepRad() {
+    for (const s of this.sensors.values()) if (s.step > 0 && this._online(s)) return s.step / 100 * DEG;
+    return 0.48 * DEG;
+  }
+
+  // How far the farthest corner of the picture is from the sensor, metres: from the stored
+  // calibration when there is one, otherwise for a sensor at the middle of the bottom edge,
+  // at floor level.
+  _farRange() {
+    const st = this.settings, W = st.wallWidth, H = st.wallHeight;
+    let far = 0;
+    for (const id of Object.keys(this.calibration.sensors)) {
+      const f = this.calibration.sensors[id].fit, p = f.sensor;
+      if (!p || !Number.isFinite(p.u) || !Number.isFinite(p.v)) continue;
+      const x = p.u / calib.STAGE_W * W, y = p.v / calib.STAGE_H * H;
+      for (const [cx, cy] of [[0, 0], [W, 0], [0, H], [W, H]]) far = Math.max(far, Math.hypot(cx - x, cy - y));
+    }
+    return far > 0 ? far : Math.hypot(W / 2, H + st.wallBottom);
+  }
+
+  // Can the thing held on the targets work at all? The sensor only sees what reaches its
+  // beam, which passes planeOffset in front of the wall, and it needs two neighbouring beams
+  // on it wherever a target is.
+  //   problem 'cannot-reach'  a ball pressed on the wall ends short of the beam, or reaches
+  //                           less than 1.5 cm into it: the hand behind it would be measured
+  //           'too-thin'      a tube thinner than two beam spacings at the far corners
+  _probeCheck() {
+    const st = this.settings, probe = this._probe();
+    const spacing = this._stepRad() * this._farRange();
+    // Two beams always land on something two spacings wide; a little less still works.
+    const min = Math.ceil(2 * spacing * 100 - 0.3 - 1e-6) / 100;
+    const out = { type: probe.type, diameter: probe.diameter, planeOffset: st.planeOffset, ballDiameter: st.ballDiameter,
+      minThickness: min, minLength: Math.ceil((st.planeOffset + 0.03) * 100 - 1e-6) / 100, problem: null };
+    // A game ball that only just reaches the beam is no probe either way.
+    out.ballReaches = st.ballDiameter >= st.planeOffset + 0.015 - 1e-9;
+    if (probe.type === 'ball' && probe.diameter < st.planeOffset + 0.015 - 1e-9) out.problem = 'cannot-reach';
+    else if (probe.type === 'tube' && probe.diameter < 2 * spacing - 0.003 - 1e-9) out.problem = 'too-thin';
+    return out;
+  }
+
+  _probeText(p) {
+    const c = (m) => r1(m * 100) + ' cm';
+    if (p.problem === 'cannot-reach') {
+      // With a size entered by hand it may well be a tube that is held, under the wrong name.
+      const what = this.settings.probeDiameter === null ? 'A ' + c(p.diameter) + ' ball pressed on the wall does not reach'
+        : '"What you hold on the targets" is set to the game ball, with a size of ' + c(p.diameter) + '. Pressed on the wall, that does not reach';
+      return what + ' the sensor beam, which passes ' + c(p.planeOffset) +
+        ' from the wall, so the set-up cannot be done with it. Hold a stiff tube or a bottle end-on on the targets instead: ' + c(p.minThickness) +
+        ' thick or more and at least ' + c(p.minLength) + ' long. In Settings choose "A tube or bottle held end-on" and enter its thickness.';
+    }
+    if (p.problem === 'too-thin') {
+      return 'A ' + c(p.diameter) + ' tube is too thin for the far targets: the sensor needs two of its beams on it, and out there they are ' +
+        c(p.minThickness / 2) + ' apart. Use something ' + c(p.minThickness) + ' thick or more (a wider tube, a bottle, a roll of tape on its side) and enter its thickness in Settings.';
+    }
+    return '';
+  }
+
+  // The size of the wall browser's window as last reported, by the game or by the set-up page.
+  _wallViewport() {
+    const v = this.viewports, at = this.viewportAt;
+    return at.calibrate > at.game ? v.calibrate || v.game : v.game || v.calibrate;
+  }
+
+  // Why a calibration cannot start, as the reply to the command, or null when it can. Asked
+  // before anything is touched, so a refusal leaves a running session alone.
+  _calRefusal(c) {
+    if (!calib.targets(c.preset || 'reach', this.settings)) return { ok: false, error: 'unknown-preset' };
+    if (![...this.sensors.values()].some((s) => this._online(s))) return { ok: false, error: 'no-sensor-data' };
+    if (c.background === false && ![...this.sensors.values()].some((s) => s.bg && s.bg.ready && !s.mismatch)) return { ok: false, error: 'no-background' };
+    // A probe that cannot work is refused here, with the way out, instead of a session that
+    // can only ever say "not seen".
+    const check = this._probeCheck();
+    if (check.problem) return { ok: false, error: 'probe-' + check.problem, text: this._probeText(check), probe: check };
+    // Targets shown in a window that the picture does not fill are not where they will be
+    // in full screen: ask before calibrating like that.
+    const vp = this._wallViewport(), bars = letterbox(vp);
+    if (bars && !c.anyWindow) {
+      return { ok: false, error: 'wall-not-full-screen', wall: { w: vp.w, h: vp.h },
+        text: 'The wall browser is not full screen: its window is ' + sizeText(vp) + ', so the picture is shrunk to ' + bars.pictureW + ' x ' + bars.pictureH +
+          ' with black bars. Press F11 on the wall, or start it with start.bat, then calibrate.' };
+    }
+    return null;
+  }
+
   _calStart(c) {
+    const refusal = this._calRefusal(c);
+    if (refusal) return refusal;
     const preset = c.preset || 'reach';
     const list = calib.targets(preset, this.settings);
-    if (!list) return { ok: false, error: 'unknown-preset' };
-    if (![...this.sensors.values()].some((s) => this._online(s))) return { ok: false, error: 'no-sensor-data' };
     const background = c.background !== false;
-    if (!background && ![...this.sensors.values()].some((s) => s.bg && s.bg.ready && !s.mismatch)) return { ok: false, error: 'no-background' };
+    const bars = letterbox(this._wallViewport());
     if (this.quiet.running) this._finishQuiet();
     this.capture = null;
     this.test.on = false;
@@ -767,13 +983,21 @@ class Bridge extends EventEmitter {
       fits: {}, primary: null, hint: null, progress: 0, restarts: 0,
       returnToReview: false, firstCaptureAt: -1, lastNear: -1, capturedAt: -1,
       startedAt: this.clock, probe: this._probe(),
+      ignore: [],                   // things lying in view that were once taken for the probe
+      still: false, stillSeen: -1,  // the thing just captured has not moved since
+      note: null, noteUntil: -1,    // a hint that stays for a while after its cause
+      viewport: null, mixed: null,  // window size while the targets were shown
+      // Started on purpose in a window the picture does not fill: the rings are closer
+      // together on the wall by this factor.
+      shrink: bars && c.anyWindow ? bars.kW : 1,
+      minThickness: this._probeCheck().minThickness,
     };
     this._setMode('calibrate');
     const probe = this.session.probe;
     for (const s of this.sensors.values()) {
       s.dwell.reset();
       s.det.radius = probe.type === 'hand' ? 'auto' : probe.diameter / 2;
-      s.view = { progress: 0, hint: null, blob: null };
+      s.view = this._newView();
     }
     this._nav('calibrate');
     if (background) {
@@ -790,12 +1014,20 @@ class Bridge extends EventEmitter {
     return { ok: true, id: this.session.id };
   }
 
+  _newView() { return { progress: 0, hint: null, blob: null, thin: 0, small: 0, wide: 0, seen: null }; }
+
+  // The push-out radius for the touch check: what the technician holds on the wall there.
+  _verifyRadius() {
+    const p = this._probe();
+    return p.type === 'hand' ? 'auto' : p.type === 'tube' ? p.diameter / 2 : null;
+  }
+
   _calEnd(result, reason, extra) {
     this.session = null;
     this.capture = null;
     this.lastCal = Object.assign({ result, reason: reason || null, at: new Date().toISOString() }, extra);
     this._setMode(result === 'accepted' ? 'verify' : this._restMode());
-    if (this.mode === 'verify' && this.settings.probe === 'hand') for (const s of this.sensors.values()) s.det.radius = 'auto';
+    if (this.mode === 'verify') for (const s of this.sensors.values()) s.det.radius = this._verifyRadius();
     this._calDirty = true;
   }
 
@@ -803,7 +1035,8 @@ class Bridge extends EventEmitter {
   _calNext() {
     const ses = this.session;
     ses.firstCaptureAt = -1; ses.progress = 0; ses.hint = null; ses.restarts = 0;
-    for (const s of this.sensors.values()) { s.dwell.reset(); s.view = { progress: 0, hint: null, blob: null }; }
+    ses.note = null; ses.still = false;
+    for (const s of this.sensors.values()) { s.dwell.reset(); s.view = this._newView(); }
     let next = -1;
     if (!ses.returnToReview) {
       for (let i = 0; i < ses.targets.length; i++) if (ses.targets[i].state === 'pending') { next = i; break; }
@@ -814,11 +1047,33 @@ class Bridge extends EventEmitter {
     this._calDirty = true;
   }
 
+  // Back to a target: forget its point and wait for the probe again. What was captured there
+  // is ignored for as long as it stays, so a thing that is lying in view is not taken again.
+  _calRetake(i, note) {
+    const ses = this.session, t = ses.targets[i], now = this.clock;
+    for (const id of Object.keys(t.captures)) ses.ignore.push({ sensor: id, x: t.captures[id].x, y: t.captures[id].y, seenAt: now });
+    t.state = 'pending'; t.captures = {};
+    ses.phase = 'target'; ses.index = i; ses.targetAt = now; ses.firstCaptureAt = -1; ses.progress = 0; ses.hint = null; ses.restarts = 0;
+    ses.still = false;
+    if (note) { ses.note = note; ses.noteUntil = now + 20; }
+    for (const s of this.sensors.values()) { s.dwell.reset(); s.view = this._newView(); }
+    this._calFit();
+    this._calDirty = true;
+  }
+
   _calFit() {
     const ses = this.session;
     ses.fits = {};
     let most = 0;
     ses.primary = null;
+    // The window the targets were shown in: the first capture's, and whether a later capture
+    // was made in a window of another size (full screen switched on or off in between).
+    ses.viewport = null; ses.mixed = null;
+    for (const t of ses.targets) {
+      if (!Object.keys(t.captures).length || !t.viewport) continue;
+      if (!ses.viewport) ses.viewport = t.viewport;
+      else if (sizeDiffers(ses.viewport, t.viewport)) ses.mixed = t.viewport;
+    }
     for (const s of this.sensors.values()) {
       const pts = [];
       for (const t of ses.targets) {
@@ -826,7 +1081,12 @@ class Bridge extends EventEmitter {
         if (c) pts.push({ id: t.id, x: c.x, y: c.y, u: t.u, v: t.v });
       }
       if (pts.length > most) { most = pts.length; ses.primary = s.id; }
-      if (pts.length >= 2) ses.fits[s.id] = calib.solve(pts, { wallWidth: this.settings.wallWidth, wallHeight: this.settings.wallHeight, probe: ses.probe.type });
+      if (pts.length >= 2) {
+        // A held probe that leans differently on the two rows looks exactly like a stretched
+        // picture, so the fit keeps square pixels unless the setting asks otherwise.
+        ses.fits[s.id] = this._remarks(calib.solve(pts, { wallWidth: this.settings.wallWidth, wallHeight: this.settings.wallHeight,
+          probe: ses.probe.type === 'hand' ? 'hand' : 'ball', allowAffine: this.settings.stretchFit === true }), ses);
+      }
     }
     // Residuals onto the targets, from the sensor with the most points.
     const fit = ses.primary && ses.fits[ses.primary];
@@ -837,13 +1097,65 @@ class Bridge extends EventEmitter {
     }
   }
 
-  // A blob the size of the probe? Wide things (arms, bodies) and specks are not.
-  _probeSized(c, stepRad) {
+  // What only the bridge knows about a fit: the window the targets were shown in, and the
+  // sensor's place as taped by the technician.
+  _remarks(fit, ses) {
+    if (!fit || !fit.ok) return fit;
+    const st = this.settings;
+    const set = (id, level, text) => {
+      const c = fit.checks.find((k) => k.id === id);
+      if (c) { c.level = level; c.text = text; } else fit.checks.push({ id, level, text });
+    };
+    // A picture that did not fill the window measures narrower by exactly that much.
+    const vp = ses.viewport || this.viewports.calibrate, bars = letterbox(vp);
+    const width = fit.checks.find((k) => k.id === 'width');
+    if (bars && width && width.level !== 'green' && Math.abs(fit.widthM / st.wallWidth - bars.kW) < 0.03 && bars.kW < 0.985) {
+      set('width', 'red', 'Measured wall width ' + fit.widthM.toFixed(2) + ' m (setting: ' + Number(st.wallWidth).toFixed(2) + ' m): the wall browser was not full screen. Its window was ' +
+        sizeText(vp) + ', so the picture was shrunk to ' + bars.pictureW + ' x ' + bars.pictureH + ' with black bars. Do not change the width setting: press F11 on the wall or start it with start.bat, then calibrate again.');
+    }
+    if (ses.mixed) {
+      set('window', 'red', 'The wall picture changed size during the set-up (' + sizeText(ses.viewport) + ', then ' + sizeText(ses.mixed) +
+        '), so the targets were not all shown at the same place. Start the set-up again and leave the wall browser as it is until it is saved.');
+    }
+    // Every target off by the same amount (a tube that droops the same way each time, a wrong
+    // size entry) fits together perfectly. Only the sensor's place gives it away.
+    const p = fit.sensor, cm = (m) => Math.round(Math.abs(m) * 100) + ' cm';
+    if (p && p.plausible && p.side === 'bottom') {
+      const parts = [];
+      if (st.sensorBelow !== null && Math.abs(p.belowBottomM - st.sensorBelow) > 0.03) {
+        parts.push('the calibration puts the sensor ' + p.belowBottomM.toFixed(2) + ' m below the bottom edge, the tape measure says ' + st.sensorBelow.toFixed(2) +
+          ' m: hits will land about ' + cm(p.belowBottomM - st.sensorBelow) + ' too ' + (p.belowBottomM < st.sensorBelow ? 'high' : 'low'));
+      }
+      if (st.sensorFromLeft !== null && Math.abs(p.fromLeftM - st.sensorFromLeft) > 0.03) {
+        parts.push('it puts the sensor ' + p.fromLeftM.toFixed(2) + ' m from the left edge, the tape measure says ' + st.sensorFromLeft.toFixed(2) +
+          ' m: hits will land about ' + cm(p.fromLeftM - st.sensorFromLeft) + ' too far ' + (p.fromLeftM < st.sensorFromLeft ? 'right' : 'left'));
+      }
+      if (parts.length) {
+        const text = parts.join('; ');
+        set('sensor', 'amber', text[0].toUpperCase() + text.slice(1) + '. The probe was held off square the same way on every target, or "Size of what you hold on the targets" is wrong.');
+      }
+    }
+    fit.level = fit.checks.some((k) => k.level === 'red') ? 'red' : fit.checks.some((k) => k.level === 'amber') ? 'amber' : 'green';
+    return fit;
+  }
+
+  // A blob the size of the probe? Wide things (arms, bodies) and specks are not. Returns
+  // null when it is, otherwise why not:
+  //   'wide'   wider than the probe and a hand's width
+  //   'small'  seen well enough, but clearly narrower than the size entered for the probe
+  //   'thin'   too thin for the sensor at this distance: two beams do not fit on it
+  _probeWhy(c, stepRad) {
     const probe = this.session.probe;
     const d = probe.type === 'hand' ? 0.12 : probe.diameter;
     const need = Math.max(2, Math.min(8, Math.floor(0.5 * d / (stepRad * c.range))));
-    return c.core >= need && c.width >= 0.04 && c.width <= d + 0.10;
+    // At least 4 cm across, or six tenths of a probe that is thinner than that would allow.
+    const floor = Math.min(0.04, 0.6 * d);
+    if (c.width > d + 0.10) return 'wide';
+    if (c.core >= need && c.width >= floor - 1e-9) return null;
+    return need > 2 && c.core >= 2 && c.width >= 0.02 ? 'small' : 'thin';
   }
+
+  _probeSized(c, stepRad) { return this._probeWhy(c, stepRad) === null; }
 
   _calScan(s, scan, now) {
     const ses = this.session;
@@ -852,13 +1164,32 @@ class Bridge extends EventEmitter {
     const result = s.det.process(scan);
     const stepRad = scan.step / 100 * DEG;
     const target = ses.targets[ses.index];
+    // Things that were taken for the probe once and turned out to be lying there are left
+    // out for as long as they stay.
+    let clusters = result.clusters;
+    if (ses.ignore.length) {
+      const mine = ses.ignore.filter((g) => g.sensor === s.id);
+      if (mine.length) {
+        clusters = clusters.filter((c) => {
+          let hit = false;
+          for (const g of mine) if (Math.hypot(c.x - g.x, c.y - g.y) < 0.15) { g.seenAt = now; hit = true; }
+          return !hit;
+        });
+        ses.ignore = ses.ignore.filter((g) => g.sensor !== s.id || now - g.seenAt < 1.5);
+      }
+    }
     if (ses.phase === 'lift') {
       // Wait until the probe (or the hand that held it) has left the last target.
       const c = target && target.captures[s.id];
-      if (c && result.clusters.some((k) => Math.hypot(k.x - c.x, k.y - c.y) < 0.5)) ses.lastNear = now;
+      if (c) {
+        if (clusters.some((k) => Math.hypot(k.x - c.x, k.y - c.y) < 0.5)) ses.lastNear = now;
+        // Still exactly where it was captured? A probe that is taken away is not.
+        if (clusters.some((k) => Math.hypot(k.x - c.x, k.y - c.y) < 0.08)) ses.stillSeen = now;
+        else if (now - ses.stillSeen > 0.3) ses.still = false;
+      }
       return result;
     }
-    s.dwell.update(result.clusters.filter((c) => this._probeSized(c, stepRad)), scan.stamp, stepRad);
+    s.dwell.update(clusters.filter((c) => this._probeSized(c, stepRad)), scan.stamp, stepRad);
     if (target.captures[s.id]) return result;
 
     // Which of the blobs can be the probe on this target?
@@ -866,40 +1197,86 @@ class Bridge extends EventEmitter {
     for (const t of ses.targets) if (t.captures[s.id]) mine.push({ t, c: t.captures[s.id] });
     let tracks = s.dwell.tracks.filter((tr) => scan.stamp - tr.since >= 0.3 && tr.missed <= 1);
     const fit = ses.fits[s.id];
-    let elsewhere = false;           // one probe-sized blob, but not where the wall width says
-    if (mine.length === 1) {
-      // One point so far: the probe must be the right distance from it.
+    let here = () => true;           // is a blob where the probe on this target would be?
+    let why = null;                  // why nothing can be taken, when it is not "nothing is there"
+    if (mine.length === 0) {
+      // The first target: anything probe-sized, except what lies level with the sensor.
+      const up = tracks.filter((tr) => tr.my >= FLOOR_BAND);
+      if (!up.length && tracks.length) why = 'floor-object';
+      tracks = up;
+      here = (c) => c.y >= FLOOR_BAND;
+    } else if (mine.length === 1) {
+      // One point so far: the probe must be the right distance from it. That distance comes
+      // from the wall width setting.
       const pxPerM = calib.STAGE_W / this.settings.wallWidth;
-      const want = Math.hypot(target.u - mine[0].t.u, target.v - mine[0].t.v) / pxPerM;
-      const dist = (tr) => Math.hypot(tr.mx - mine[0].c.x, tr.my - mine[0].c.y);
-      const near = tracks.filter((tr) => Math.abs(dist(tr) - want) <= 0.06 * want + 0.15);
-      // That distance comes from the wall width setting. If the setting is somewhat wrong,
-      // nothing is where it says: then take the one probe-sized blob between 0.6 and 1.6
-      // times that far, and let the review's width check tell that the setting is off. A leg
-      // at half the distance (mid wall) is still not taken.
-      const loose = near.length ? near : tracks.filter((tr) => dist(tr) >= 0.6 * want && dist(tr) <= 1.6 * want);
-      tracks = loose.length === 1 ? loose : near;
-      elsewhere = !tracks.length && s.dwell.tracks.filter((tr) => dist(tr) >= 0.5).length === 1;
+      const want = Math.hypot(target.u - mine[0].t.u, target.v - mine[0].t.v) / pxPerM * ses.shrink;
+      const dist = (p) => Math.hypot(p.x - mine[0].c.x, p.y - mine[0].c.y);
+      const inGate = (d) => Math.abs(d - want) <= 0.06 * want + 0.15;
+      // Still no fit, so still nothing level with the sensor: a ball on the carpet under the
+      // second target is the right distance from the first.
+      tracks = tracks.filter((tr) => tr.my >= FLOOR_BAND);
+      const near = tracks.filter((tr) => inGate(dist({ x: tr.mx, y: tr.my })));
+      // One steady probe-sized blob, but at another distance: either the setting is wrong,
+      // the first point was taken from something else, or the picture does not fill the
+      // window. It is never taken (a probe resting on the wall on the way, or a ball on the
+      // carpet, would spoil the fit); the hint says what to check.
+      const others = tracks.filter((tr) => dist({ x: tr.mx, y: tr.my }) >= 0.5);
+      if (!near.length && others.length === 1) {
+        const bars = letterbox(this.viewports.calibrate || this.viewports.game);
+        const ratio = dist({ x: others[0].mx, y: others[0].my }) / want;
+        why = ses.shrink === 1 && bars && bars.kW < 0.985 && Math.abs(ratio - bars.kW) < 0.05 ? 'not-full-screen' : 'wall-width';
+      }
+      tracks = near;
+      here = (c) => c.y >= FLOOR_BAND && inGate(dist(c));
     } else if (mine.length >= 2 && fit && fit.ok) {
       // A provisional fit says where the target is in the sensor's frame.
       const maps = fit.mirrorDecided === 'undecided' ? [fit.alternatives.plain, fit.alternatives.mirrored] : [fit.matrix];
       const gate = mine.length >= 4 ? 0.30 : 0.35;
       const spots = maps.map((m) => { const inv = calib.invert(m); return inv ? calib.apply(inv, target.u, target.v) : null; }).filter(Boolean);
-      tracks = tracks.filter((tr) => spots.some((p) => Math.hypot(tr.mx - p.u, tr.my - p.v) <= gate));
+      const at = (p) => spots.some((q) => Math.hypot(p.x - q.u, p.y - q.v) <= gate);
+      tracks = tracks.filter((tr) => at({ x: tr.mx, y: tr.my }));
+      here = at;
+      // Something wide between the sensor and the ring (a leg, with a sensor at floor level)?
+      if (!tracks.length && spots.length === 1) {
+        const q = spots[0], range = Math.hypot(q.u, q.v);
+        const az = ((Math.atan2(q.u, q.v) / DEG + 180) % 360) * 100;
+        if (clusters.some((c) => c.range < range - 0.25 && c.extent >= 0.05 && az >= c.az0 - 100 && az <= c.az1 + 100)) why = 'blocked';
+      }
     }
     const view = s.view;
     view.blob = null;
+    // What sits where the probe should be, and is it the probe's size? Counted over the last
+    // second or so, because a thing at the limit is taken in one sweep and not in the next.
+    let thin = null, small = null, wide = null;
+    for (const c of clusters) {
+      if (!here(c)) continue;
+      const w = this._probeWhy(c, stepRad);
+      if (w === 'thin' && (!thin || c.width > thin.width)) thin = c;
+      else if (w === 'small' && (!small || c.width > small.width)) small = c;
+      else if (w === 'wide' && (!wide || c.width < wide.width)) wide = c;
+    }
+    view.thin = view.thin * 0.93 + (thin ? 1 : 0);
+    view.small = view.small * 0.93 + (small ? 1 : 0);
+    view.wide = view.wide * 0.93 + (wide && !thin && !small ? 1 : 0);
+    const odd = small || thin || wide;
+    // needCm: the thickness that works at every target of this wall, not only at this one.
+    if (odd) view.seen = { widthCm: r1(odd.width * 100), rangeM: r3(odd.range), needCm: r1(ses.minThickness * 100) };
     // Two blobs that could both be the probe: take neither and say so. Guessing here would
     // put a wrong point into the fit.
     if (tracks.length !== 1) {
       view.progress = 0;
-      // Nothing usable for a while: the probe may not reach into the scan plane at all.
-      view.hint = tracks.length > 1 ? 'two-objects' : now - ses.targetAt > 6 ? (elsewhere ? 'wall-width' : 'not-seen') : null;
+      const waited = now - ses.targetAt;
+      view.hint = tracks.length > 1 ? 'two-objects'
+        : waited > 3 && view.small > 6 ? 'size-smaller'
+          : waited > 3 && view.thin > 6 ? 'too-thin'
+            : waited > 3 && view.wide > 6 ? 'too-wide'
+              // Nothing usable for a while: the probe may not reach into the scan plane at all.
+              : waited > 6 ? (why || 'not-seen') : null;
       return result;
     }
     const tr = tracks[0];
     const held = scan.stamp - tr.since - 0.3;
-    const share = tr.xs.length / tr.scans;
+    const share = seenShare(tr);
     view.hint = tr.restarts >= 3 ? 'brace-the-probe' : null;
     view.progress = Math.max(0, Math.min(1, held / this.settings.dwellTime));
     if (fit && fit.ok && fit.mirrorDecided !== 'undecided') {
@@ -909,8 +1286,12 @@ class Bridge extends EventEmitter {
     ses.restarts = Math.max(ses.restarts, tr.restarts);
     if (view.progress >= 1 && share >= 0.8) {
       target.captures[s.id] = { x: tr.mx, y: tr.my, spreadCm: r1(tr.spread * 100), scans: tr.xs.length, rangeM: r3(tr.range), widthM: r3(tr.width) };
+      target.viewport = this.viewports.calibrate || null;
       if (ses.firstCaptureAt < 0) ses.firstCaptureAt = now;
       this.lastActivity = now;
+    } else if (view.progress >= 1) {
+      // Held long enough, but the sensor saw it in too few of its sweeps.
+      view.hint = 'seen-on-and-off';
     }
     return result;
   }
@@ -923,18 +1304,28 @@ class Bridge extends EventEmitter {
       const active = [...this.sensors.values()].filter((s) => this._online(s) && s.bg && s.bg.ready && !s.mismatch);
       let progress = 0, hint = active.length ? null : 'no-data';
       for (const s of active) { progress = Math.max(progress, target.captures[s.id] ? 1 : s.view.progress); hint = hint || s.view.hint; }
+      if (ses.note && now > ses.noteUntil) ses.note = null;
+      // What happened a moment ago (a thing lying there was taken for the probe) stays on
+      // show until the probe is being held or the sensor has something more exact to say.
+      if (ses.note && progress === 0 && (!hint || hint === 'not-seen')) hint = ses.note;
       ses.progress = progress; ses.hint = hint;
       // Done when every sensor has the point; a sensor that cannot see it is not waited
       // for longer than a second and a half.
       if (ses.firstCaptureAt >= 0 && (active.every((s) => target.captures[s.id]) || now - ses.firstCaptureAt > 1.5)) {
         target.state = 'done';
         ses.phase = 'lift'; ses.capturedAt = now; ses.lastNear = now; ses.progress = 1; ses.hint = null;
+        ses.still = true; ses.stillSeen = now;
         this._calFit();
         this._calDirty = true;
       }
     } else if (ses.phase === 'lift') {
       if (now - ses.lastNear >= 0.5) this._calNext();
-      else if (now - ses.capturedAt > 3) ses.hint = 'remove-probe';
+      else if (ses.still && now - ses.capturedAt > LYING_AFTER) {
+        // Nobody holds a probe that still for that long after "take it off": it is something
+        // lying in the sensor's view (a ball on the carpet, a foot). Drop the point, ignore
+        // the thing, and ask for the same target again.
+        this._calRetake(ses.index, 'lying-object');
+      } else if (now - ses.capturedAt > 3) ses.hint = 'remove-probe';
     }
   }
 
@@ -963,6 +1354,8 @@ class Bridge extends EventEmitter {
       hint: ses.hint,
       restarts: ses.restarts,
       blob: ses.phase === 'target' && primary ? primary.view.blob : null,
+      // With the hints too-thin, size-smaller and too-wide: what the sensor measured there.
+      seen: ses.phase === 'target' ? this._seenNow() : null,
       probe: ses.probe,
       done,
       targets: ses.targets.map((t, i) => ({
@@ -981,6 +1374,12 @@ class Bridge extends EventEmitter {
       for (const id of Object.keys(ses.fits)) out.fits[id] = this._fitSummary(ses.fits[id]);
     }
     return out;
+  }
+
+  // The odd-sized thing the sensors see where the probe should be (see _calScan).
+  _seenNow() {
+    for (const s of this.sensors.values()) if (s.view && s.view.seen && s.view.hint && /^(too-thin|size-smaller|too-wide)$/.test(s.view.hint)) return s.view.seen;
+    return null;
   }
 
   _fitSummary(fit) {
@@ -1007,7 +1406,9 @@ class Bridge extends EventEmitter {
       if (!f.ok || (id !== ses.primary && f.level === 'red')) continue;
       this.calibration.sensors[id] = {
         fit: f, preset: ses.preset, probe: ses.probe, acceptedAt: new Date().toISOString(),
-        forced: f.level === 'red', viewport: this.viewports.calibrate,
+        // The window size while the targets were on the wall, not the size at this moment:
+        // full screen may have been switched since.
+        forced: f.level === 'red', viewport: ses.viewport || this.viewports.calibrate,
       };
       const s = this.sensors.get(id);
       if (s) s.det.setTransform(f);
@@ -1016,9 +1417,9 @@ class Bridge extends EventEmitter {
     this.calibration.version = 1;
     this.calibration.savedAt = new Date().toISOString();
     this.calibration.stage = { w: calib.STAGE_W, h: calib.STAGE_H };
-    this._save('calibration', this.calibration);
+    const written = this._save('calibration', this.calibration);
     this._calEnd('accepted', null, { sensors: saved, fit: this._fitSummary(fit) });
-    return { ok: true, sensors: saved, mode: this.mode };
+    return this._saved({ ok: true, sensors: saved, mode: this.mode }, written);
   }
 
   // ------------------------------------------------------------------------------------
@@ -1050,6 +1451,13 @@ class Bridge extends EventEmitter {
     this._setMode(q.prevMode === 'quiet' ? this._restMode() : q.prevMode);
   }
 
+  // A reply to a command that wrote a file: says so when the file could not be written, so
+  // the page can tell the technician at the button instead of in a remark elsewhere.
+  _saved(reply, written) {
+    if (!written) { reply.saved = false; reply.saveError = this.lastError; }
+    return reply;
+  }
+
   _stopRecording() {
     for (const s of this.sensors.values()) if (s.rec) { s.rec.close(); s.rec = null; }
     this.recording.on = false;
@@ -1074,9 +1482,12 @@ class Bridge extends EventEmitter {
         this._nav('calibrate');
         return { ok: true, delay, seconds: this.settings.backgroundSeconds };
       }
-      case 'calibrate':
+      case 'calibrate': {
+        const refusal = this._calRefusal(c);
+        if (refusal) return refusal;
         if (this.session) this._calEnd('cancelled', 'restarted');
         return this._calStart(c);
+      }
       case 'skip': {
         const ses = this.session;
         if (!ses || (ses.phase !== 'target' && ses.phase !== 'lift')) return { ok: false, error: 'no-target' };
@@ -1089,14 +1500,11 @@ class Bridge extends EventEmitter {
         const ses = this.session;
         if (!ses || !['target', 'lift', 'review'].includes(ses.phase)) return { ok: false, error: 'no-session' };
         const i = c.index === undefined ? ses.index : c.index;
-        const t = ses.targets[i];
-        if (!t) return { ok: false, error: 'bad-index' };
+        if (!Number.isInteger(i) || i < 0 || i >= ses.targets.length) return { ok: false, error: 'bad-index' };
         if (ses.phase === 'review') ses.returnToReview = true;
-        t.state = 'pending'; t.captures = {};
-        ses.phase = 'target'; ses.index = i; ses.targetAt = this.clock; ses.firstCaptureAt = -1; ses.progress = 0; ses.hint = null; ses.restarts = 0;
-        for (const s of this.sensors.values()) { s.dwell.reset(); s.view = { progress: 0, hint: null, blob: null }; }
-        this._calFit();
-        this._calDirty = true;
+        // Whatever gave the old point is not taken again while it stays where it is: after a
+        // redo the probe has to come off the wall for a moment, and a thing lying there is out.
+        this._calRetake(i, null);
         return { ok: true, index: i };
       }
       case 'finish': {
@@ -1119,7 +1527,7 @@ class Bridge extends EventEmitter {
         if (this.quiet.running) this._finishQuiet();
         this.test.on = false;
         this._setMode('verify');
-        if (this.settings.probe === 'hand') for (const s of this.sensors.values()) s.det.radius = 'auto';
+        for (const s of this.sensors.values()) s.det.radius = this._verifyRadius();
         this._nav('calibrate');
         return { ok: true, mode: this.mode };
       case 'test':
@@ -1155,7 +1563,9 @@ class Bridge extends EventEmitter {
         if (c.stop) { this._stopRecording(); return { ok: true, files: this.recording.files.map((f) => path.basename(f)) }; }
         if (this.recording.on) this._stopRecording();
         const seconds = Math.max(1, Math.min(3600, Number(c.seconds) || 30));
-        const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+        // The PC's own date and time, so the name matches what the technician noted.
+        const d = new Date(), two = (v) => String(v).padStart(2, '0');
+        const stamp = d.getFullYear() + two(d.getMonth() + 1) + two(d.getDate()) + '-' + two(d.getHours()) + two(d.getMinutes()) + two(d.getSeconds());
         const files = [];
         for (const s of this.sensors.values()) {
           if (!this._online(s)) continue;
@@ -1175,10 +1585,10 @@ class Bridge extends EventEmitter {
             if (r.ok) this.settings[key] = r.value; else rejected.push(key);
           }
         }
-        this._saveSettings();
+        const written = this._saveSettings();
         this.merger.configure(this.settings);
-        for (const s of this.sensors.values()) s.det.configure(this.settings);
-        return { ok: true, settings: this.settings, rejected };
+        for (const s of this.sensors.values()) { s.det.configure(this.settings); if (this.mode === 'verify') s.det.radius = this._verifyRadius(); }
+        return this._saved({ ok: true, settings: this.settings, rejected }, written);
       }
       case 'game':
         if (this.session) this._calEnd('cancelled', 'left for the game');
@@ -1197,13 +1607,16 @@ class Bridge extends EventEmitter {
         const w = Number(c.w), h = Number(c.h);
         if (!(w > 0 && h > 0)) return { ok: false, error: 'bad-size' };
         this.viewports[c.page] = { w: Math.round(w), h: Math.round(h), dpr: Number(c.dpr) || 1 };
+        this.viewportAt[c.page] = this.clock;
+        // The game page also says whether it is on show or in a background tab.
+        if (c.page === 'game' && typeof c.visible === 'boolean') this.wallVisible = c.visible;
         return { ok: true };
       }
       case 'adopt': {
         // Move a stored calibration to another sensor address (the unit got a new address,
         // or a recording of it is being replayed).
-        const from = this.calibration.sensors[c.from];
-        if (!from || typeof c.to !== 'string' || !c.to) return { ok: false, error: 'bad-sensor' };
+        const from = typeof c.from === 'string' ? this._cal(c.from) : null;
+        if (!from || typeof c.to !== 'string' || !c.to || c.to === '__proto__') return { ok: false, error: 'bad-sensor' };
         this.calibration.sensors[c.to] = from;
         delete this.calibration.sensors[c.from];
         this._save('calibration', this.calibration);
@@ -1215,7 +1628,7 @@ class Bridge extends EventEmitter {
         return { ok: true };
       }
       case 'forget': {
-        if (!this.calibration.sensors[c.sensor]) return { ok: false, error: 'bad-sensor' };
+        if (typeof c.sensor !== 'string' || !this._cal(c.sensor)) return { ok: false, error: 'bad-sensor' };
         delete this.calibration.sensors[c.sensor];
         this._save('calibration', this.calibration);
         const s = this.sensors.get(c.sensor);
@@ -1238,7 +1651,7 @@ class Bridge extends EventEmitter {
     const warn = (code, text, sensor) => warnings.push(sensor ? { code, text, sensor } : { code, text });
     for (const s of this.sensors.values()) {
       const online = this._online(s);
-      const cal = this.calibration.sensors[s.id];
+      const cal = this._cal(s.id);
       const bg = s.bg && s.bg.ready ? s.bg : null;
       const codes = [];
       const w = (code, text) => { codes.push(code); warn(code, text, s.id); };
@@ -1252,6 +1665,13 @@ class Bridge extends EventEmitter {
       else if (s.mismatch) w('background-mismatch', 'The sensor resolution changed since the background was captured: capture it again.');
       else if (s.det.stale) w('background-stale', 'The empty scene no longer matches the background: capture it again.');
       if (!cal) w('not-calibrated', 'This sensor is not calibrated.');
+      // Something that stood close to the sensor while the empty wall was measured is part
+      // of the background now, and the wall behind it is not watched.
+      const shaded = cal && bg && !s.mismatch ? this._shaded(s, cal, bg) : 0;
+      if (shaded >= 0.02) {
+        w('background-hides', 'When the empty wall was measured, something stood in the sensor\'s view and hid about ' + Math.round(shaded * 100) +
+          '% of the picture; balls landing behind it are not seen. Clear the floor at the foot of the wall (balls, feet, cables), then measure the empty wall again (step 1).');
+      }
       sensors.push({
         id: s.id, online, ageS: r1(now - s.lastPacket),
         packetsPerS: Math.round(s.pps), scansPerS: r1(s.sps), pointsPerScan: Math.round(s.points),
@@ -1277,14 +1697,36 @@ class Bridge extends EventEmitter {
     // Fewest balls are missed with the plane about 0.78 ball diameters out
     // (docs/detection-study.md). From 0.87 on the ball barely reaches the plane and the rate
     // falls off quickly; much closer in, fast balls spend too little time in it.
-    if (offset > 0.87 * ball || offset < 0.6 * ball) {
-      warn('plane-offset', 'The plane offset setting is ' + r1(offset * 100) + ' cm for a ' + r1(ball * 100) + ' cm ball. Fewest balls are missed with the scan plane about three quarters of a ball diameter from the wall (' + r1(ball * 78) + ' cm)' +
-        (offset > 0.87 * ball ? ': at this setting the ball barely reaches the plane.' : ': at this setting fast balls pass between two looks of the sensor more often.'));
+    const cmOf = (m) => r1(m * 100) + ' cm';
+    if (offset > 0.87 * ball) {
+      // Where the sensor cannot be moved, the ball is what can change: say both ways out.
+      // The shares are from the simulator (docs/SENSOR.md, "When the beam cannot be moved").
+      const beyond = offset >= ball;
+      warn('plane-offset', 'The sensor beam passes ' + cmOf(offset) + ' from the wall, which is far out for ' + cmOf(ball) + ' balls: ' +
+        (beyond ? 'a ball on the wall does not reach the beam at all and is only seen in flight. Expect roughly two in three ordinary throws and half of the hard ones to count.'
+          : 'a ball on the wall barely reaches the beam. Expect roughly nine in ten ordinary throws and three in four hard ones to count.') +
+        ' Either move the beam closer to the wall (best for this ball: ' + cmOf(ball * 0.78) + '), or, where the sensor is fixed, use balls of ' +
+        Math.round(offset / 0.78 * 100) + ' cm or more; softer balls that bounce less are also seen more often.');
+    } else if (offset < 0.6 * ball) {
+      warn('plane-offset', 'The sensor beam passes ' + cmOf(offset) + ' from the wall, which is close in for ' + cmOf(ball) + ' balls: fast balls pass between two looks of the sensor more often. Fewest are missed with the beam about three quarters of a ball from the wall (' + cmOf(ball * 0.78) + ').');
     }
+    // The thing held on the targets must be able to work before a set-up is started.
+    const probe = this._probeCheck();
+    if (probe.problem) warn('probe-' + probe.problem, this._probeText(probe));
     const noData = !sensors.some((s) => s.online);
     const lat = this.latency.slice().sort((a, b) => a - b);
     const vp = this._layout();
     if (vp.changed) warn('layout-changed', 'The game page is ' + vp.game.w + ' x ' + vp.game.h + ' but the wall was calibrated at ' + vp.calibrated.w + ' x ' + vp.calibrated.h + ': hits will be off. Use the same full-screen mode for both.');
+    if (vp.bars) {
+      warn('not-full-screen', 'The wall browser is not full screen: its window is ' + sizeText(vp.bars.window) + ', so the picture is shrunk to ' + vp.bars.pictureW + ' x ' + vp.bars.pictureH +
+        ' with black bars. Press F11 on the wall, or start it with start.bat. A calibration holds only for the picture size it was made at.');
+    }
+    if (vp.open > 1) warn('two-walls', 'The game is open ' + vp.open + ' times on the wall PC. Every copy plays and counts on its own: close the extra tab or window.');
+    if (this.hidden) {
+      warn('wall-hidden', this.hidden.dark
+        ? 'The sensor gets nothing back from a wide part of its view, ' + this.hidden.percent + '% of the wall or more: something is lying on the sensor or right against it. Balls landing behind it are not seen.'
+        : 'Something close to the sensor hides about ' + this.hidden.percent + '% of the wall from it; balls landing behind it are not seen. Look for a ball or another object lying at the foot of the wall near the sensor and take it away.');
+    }
     const cap = this.capture;
     return {
       enabled: true,
@@ -1305,16 +1747,41 @@ class Bridge extends EventEmitter {
       quiet: { running: this.quiet.running, seconds: this.quiet.seconds, remaining: this.quiet.remaining, hits: this.quiet.hits, result: this.quiet.result },
       recording: { on: this.recording.on, remaining: this.recording.remaining, packets: this.recording.packets, files: this.recording.files.map((f) => path.basename(f)) },
       wall: vp,
+      probe,
+      hidden: this.hidden,
       warnings,
     };
   }
 
+  // Share of the picture that lies behind something the stored background holds well in
+  // front of the wall (a ball that lay beside the sensor while the empty wall was measured).
+  // Worked out once per background and calibration.
+  _shaded(s, cal, bg) {
+    const key = bg.capturedAt + '|' + cal.acceptedAt + '|' + bg.patches.length;
+    if (!s.shaded || s.shaded.key !== key) s.shaded = { key, fraction: s.det.shadowed() };
+    return s.shaded.fraction || 0;
+  }
+
   _layout() {
     let calibrated = null;
-    for (const id of Object.keys(this.calibration.sensors)) calibrated = calibrated || this.calibration.sensors[id].viewport || null;
+    for (const id of Object.keys(this.calibration.sensors)) {
+      const v = this.calibration.sensors[id].viewport;
+      if (!calibrated && v && v.w > 0 && v.h > 0) calibrated = v;
+    }
     const game = this.viewports.game;
-    const changed = !!(calibrated && game && (Math.abs(calibrated.w - game.w) > 2 || Math.abs(calibrated.h - game.h) > 2));
-    return { game, calibrate: this.viewports.calibrate, calibrated, changed };
+    // Compared in device pixels, so zooming a page on the wall PC raises no false alarm.
+    const changed = !!(calibrated && game && sizeDiffers(calibrated, game));
+    // Does the picture fill the wall browser's window right now, and did it when calibrated?
+    const now = this._wallViewport(), bars = letterbox(now);
+    return {
+      game, calibrate: this.viewports.calibrate, calibrated, changed,
+      bars: bars ? { window: { w: now.w, h: now.h }, pictureW: bars.pictureW, pictureH: bars.pictureH } : null,
+      calibratedInWindow: !!letterbox(calibrated),
+      // How many game pages are connected (null: not known), and whether the game said it is
+      // on show (false: it sits in a background tab; its reported size is then the last known).
+      open: this.pages ? this.pages.wall : null,
+      visible: this.pages && this.pages.wall === 0 ? null : this.wallVisible,
+    };
   }
 
   state() {
@@ -1322,7 +1789,7 @@ class Bridge extends EventEmitter {
     for (const id of Object.keys(this.calibration.sensors)) {
       const c = this.calibration.sensors[id];
       const s = this.sensors.get(id);
-      const inv = c.fit.inverse || calib.invert(c.fit.matrix);
+      const inv = Array.isArray(c.fit.inverse) && c.fit.inverse.length === 6 ? c.fit.inverse : calib.invert(c.fit.matrix);
       // The wall rectangle in the sensor's own frame, for drawing it on the plan view.
       const outline = inv ? [[0, 0], [calib.STAGE_W, 0], [calib.STAGE_W, calib.STAGE_H], [0, calib.STAGE_H]].map(([u, v]) => {
         const p = calib.apply(inv, u, v);
@@ -1342,6 +1809,7 @@ class Bridge extends EventEmitter {
       cal: this.calState(),
       settings: this.settings,
       derived: { bottomStrip: d.bottomStrip, mergeGate: d.mergeGate, probeDiameter: this._probe().diameter },
+      probe: this._probeCheck(),
       settingsSpec: SETTINGS,
       calibration,
       backgrounds,
@@ -1352,4 +1820,4 @@ class Bridge extends EventEmitter {
   }
 }
 
-module.exports = { Bridge, SETTINGS, defaults, NO_DATA_HINTS };
+module.exports = { Bridge, Dwell, SETTINGS, defaults, NO_DATA_HINTS, letterbox, sizeDiffers };

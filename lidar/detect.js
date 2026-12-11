@@ -693,6 +693,125 @@ class Detector {
     }
     return { cols, rows, cells, fraction: Math.round(seen / (cols * rows) * 1000) / 1000 };
   }
+
+  // Share of the wall rectangle (0..1) that lies well behind something the stored background
+  // holds: the background along that direction ends more than 30 cm in front of the wall
+  // point. That is a thing that stood near the sensor while the empty wall was measured (a
+  // ball on the carpet beside a floor-level sensor), not the wall's own frame, which ends a
+  // few centimetres from the picture's edge at most.
+  shadowed(cols, rows) {
+    cols = cols || 40; rows = rows || 16;
+    const bg = this.bg, tf = this.tf;
+    if (!bg || !bg.ready || !tf) return 0;
+    let hid = 0;
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < cols; i++) {
+        const u = (i + 0.5) / cols * STAGE_W - tf.m[2], v = (j + 0.5) / rows * STAGE_H - tf.m[5];
+        const x = tf.inv[0] * u + tf.inv[1] * v, y = tf.inv[2] * u + tf.inv[3] * v;
+        const d = Math.hypot(x, y);
+        let az = Math.atan2(x, y) / DEG + 180;
+        az = ((az % 360) + 360) % 360 * 100;
+        const b = bg.cell(az);
+        if (b >= 0 && d >= 0.1 && bg.ref[b] < d - 0.30) hid++;
+      }
+    }
+    return Math.round(hid / (cols * rows) * 1000) / 1000;
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Shadow: how much of the wall is hidden right now behind something that stays in the plane.
+//
+// The Detector only reports things on the picture. A ball that has rolled against the foot of
+// the wall next to a sensor at floor level lies outside the picture, is no obstruction and is
+// never absorbed, yet it hides a wedge of the wall for as long as it lies there. This class
+// watches the ranges themselves: a direction that reads nearer than the background sweep
+// after sweep is blocked from that range on, and a wide run of steady directions that stops
+// returning anything is blocked from the sensor on (a ball lying on the sensor is inside its
+// minimum range and gives no return at all).
+//
+// It counts per 0.1 degree cell and needs about five seconds of presence, so a thrown ball,
+// a hand and a walker never show. It only reports; detection does not use it.
+//
+//   shadow.add(scan, detector)        once per complete scan
+//   shadow.hidden(detector)           { fraction, dark } or null
+const SHADOW_LIMIT = 200;      // counters stop here
+const SHADOW_AFTER = 150;      // sweeps (about 5 s) before a direction counts as blocked
+const SHADOW_DARK_RUN = 50;    // 5 degrees of steady directions gone dark, side by side
+class Shadow {
+  constructor() {
+    this.count = new Uint8Array(NFINE);       // sweeps with a nearer return, minus two per sweep without
+    this.range = new Float32Array(NFINE);     // where the thing is, metres
+    this.dark = new Uint8Array(NFINE);        // sweeps without the return that the background has
+    this._near = new Float32Array(NFINE);
+    this._got = new Uint8Array(NFINE);
+  }
+
+  reset() { this.count.fill(0); this.dark.fill(0); }
+
+  add(scan, det) {
+    const bg = det.bg, s = det.s;
+    // A scan with lost packets has gaps that are nobody's shadow.
+    if (!bg || !bg.ready || scan.complete === false) return;
+    const near = this._near, got = this._got, count = this.count, dark = this.dark;
+    near.fill(Infinity); got.fill(0);
+    const reach = Math.round(Math.max(60, 1.25 * scan.step) / FINE);
+    for (let i = 0; i < scan.n; i++) {
+      const d = scan.dist[i];
+      if (!(d > 0)) continue;
+      const b = Math.round((scan.az[i] - FOV_MIN) / FINE);
+      if (b < 0 || b >= NFINE) continue;
+      let margin = s.margin + 0.005 * d + bg.extra[b];
+      if (bg.edge[b] && margin < s.edgeMargin) margin = s.edgeMargin;
+      const ref = bg.patch[b] < bg.ref[b] ? bg.patch[b] : bg.ref[b];
+      const fg = ref === Infinity || d < ref - margin;
+      const lo = b - reach < 0 ? 0 : b - reach, hi = b + reach >= NFINE ? NFINE - 1 : b + reach;
+      for (let k = lo; k <= hi; k++) { got[k] = 1; if (fg && d < near[k]) near[k] = d; }
+    }
+    for (let b = 0; b < NFINE; b++) {
+      if (near[b] < Infinity) {
+        this.range[b] = count[b] ? this.range[b] * 0.9 + near[b] * 0.1 : near[b];
+        if (count[b] < SHADOW_LIMIT) count[b]++;
+      } else if (count[b]) count[b] = count[b] > 2 ? count[b] - 2 : 0;
+      if (!got[b] && bg.own[b] > 0 && !bg.weak[b] && !bg.edge[b]) { if (dark[b] < SHADOW_LIMIT) dark[b]++; }
+      else if (dark[b]) dark[b] = dark[b] > 2 ? dark[b] - 2 : 0;
+    }
+  }
+
+  // The share of the watched wall rectangle behind what has been there for five seconds.
+  hidden(det, cols, rows) {
+    cols = cols || 40; rows = rows || 16;
+    const bg = det.bg, tf = det.tf;
+    if (!bg || !bg.ready || !tf) return null;
+    const count = this.count, dark = this.dark;
+    // Dark directions count only in wide runs: single dark beams are the sensor's own noise.
+    let block = null, any = false;
+    for (let b = 0, run = 0; b <= NFINE; b++) {
+      if (b < NFINE && dark[b] >= SHADOW_AFTER) { run++; continue; }
+      if (run >= SHADOW_DARK_RUN) { if (!block) block = new Uint8Array(NFINE); for (let k = b - run; k < b; k++) block[k] = 1; }
+      run = 0;
+    }
+    if (!block) {
+      for (let b = 0; b < NFINE; b++) if (count[b] >= SHADOW_AFTER) { any = true; break; }
+      if (!any) return { fraction: 0, dark: false };
+    }
+    let hid = 0, hidDark = 0;
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < cols; i++) {
+        const u = (i + 0.5) / cols * STAGE_W - tf.m[2], v = (j + 0.5) / rows * STAGE_H - tf.m[5];
+        const x = tf.inv[0] * u + tf.inv[1] * v, y = tf.inv[2] * u + tf.inv[3] * v;
+        const d = Math.hypot(x, y);
+        let az = Math.atan2(x, y) / DEG + 180;
+        az = ((az % 360) + 360) % 360 * 100;
+        const b = bg.cell(az);
+        // Only wall the sensor could otherwise watch counts.
+        if (b < 0 || d < 0.1 || !(d < Math.min(bg.ref[b], bg.patch[b]) - det.s.margin)) continue;
+        if (block && block[b]) { hid++; hidDark++; }
+        else if (count[b] >= SHADOW_AFTER && d > this.range[b] + 0.05) hid++;
+      }
+    }
+    return { fraction: Math.round(hid / (cols * rows) * 1000) / 1000, dark: hidDark > hid / 2 };
+  }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -876,4 +995,4 @@ class HitMerger {
   }
 }
 
-module.exports = { DEFAULTS, resolve, Background, Detector, HitMerger, FINE, NFINE, WIDE };
+module.exports = { DEFAULTS, resolve, Background, Detector, HitMerger, Shadow, FINE, NFINE, WIDE };

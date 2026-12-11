@@ -409,7 +409,7 @@ function sanitize(c){
   for(const k in DEF){if(!(k in c))continue;const v=c[k],d=DEF[k];
     if(typeof d==='number'){const n=Number(v);if(isFinite(n))o[k]=n}
     else if(typeof d==='boolean')o[k]=!!v; else o[k]=String(v).slice(0,k.endsWith('Asset')?80:60)}
-  o.dur=clamp(Math.round(o.dur),10,120);o.n=clamp(Math.round(o.n),3,7);o.speed=clamp(o.speed,.4,2.5);o.size=clamp(o.size,.6,1.6);o.tol=clamp(o.tol,1,1.8);o.auto=clamp(Math.round(o.auto),0,120);
+  o.dur=clamp(Math.round(o.dur),10,120);o.n=clamp(Math.round(o.n),3,7);o.speed=clamp(o.speed,.4,2.5);o.size=clamp(o.size,.4,1.6);o.tol=clamp(o.tol,1,1.8);o.auto=clamp(Math.round(o.auto),0,120);
   if(!['operator','throw'].includes(o.start))o.start='operator';
   for(const k of ['prizeAsset','prize2Asset'])if(o[k]&&(!ASSET_RE.test(o[k])||o[k].includes('..')))o[k]='';
   return o}
@@ -426,7 +426,7 @@ const FIELDS=[
   {k:'dur',label:'Game time',type:'range',min:15,max:60,step:5,fmt:v=>v+' s'},
   {k:'n',label:'Stars to hit',type:'range',min:3,max:7,step:1,fmt:v=>String(v)},
   {k:'speed',label:'Star movement',type:'range',min:.4,max:2,step:.1,fmt:v=>v<.75?'Gentle':v<1.35?'Normal':'Fast'},
-  {k:'size',label:'Star size',type:'range',min:.7,max:1.4,step:.05,fmt:v=>Math.round(v*100)+'%'},
+  {k:'size',label:'Star size',type:'range',min:.4,max:1.4,step:.05,fmt:v=>Math.round(v*100)+'% \u00b7 about '+Math.round(v*Math.min(86.4,516/cfg.n))+' cm wide'},
   {k:'tol',label:'Hit tolerance',type:'range',min:1,max:1.6,step:.05,fmt:v=>'+'+Math.round((v-1)*100)+'%'},
   {k:'start',label:'How a game starts',type:'select',opts:[['operator','Operator presses Start'],['throw','Player throws at the start star']]},
   {k:'auto',label:'After a game ends',type:'select',opts:[[0,'Wait for Next player'],[10,'Reset by itself after 10 s'],[20,'Reset by itself after 20 s'],[45,'Reset by itself after 45 s']]},
@@ -849,6 +849,14 @@ function render(c,t){
   c.globalAlpha=1}
 
 /* ---------- audio ---------- */
+// Win music: assets/win.mp3 next to the page. If it is missing or blocked, the synthesised jingle plays instead.
+const MUSIC={el:null,ok:false,fade:0,
+  init(){if(this.el)return;try{const a=this.el=new Audio();a.preload='auto';a.addEventListener('canplaythrough',()=>{this.ok=true});a.addEventListener('error',()=>{this.ok=false});a.src='assets/win.mp3';a.load()}catch(e){}},
+  play(fallback){const a=this.el;if(!cfg.sound)return;if(!a||!this.ok){fallback();return}
+    clearInterval(this.fade);try{a.currentTime=0;a.volume=1;const p=a.play();if(p&&p.catch)p.catch(()=>fallback())}catch(e){fallback()}},
+  stop(){const a=this.el;if(!a||a.paused)return;clearInterval(this.fade);
+    this.fade=setInterval(()=>{const v=a.volume-.12;if(v<=0){clearInterval(this.fade);a.pause();a.volume=1}else a.volume=v},40)}};
+MUSIC.init();
 const A={ctx:null,
   unlock(){if(!this.ctx){try{const C=window.AudioContext||window.webkitAudioContext;if(!C)return;const c=this.ctx=new C();
       this.out=c.createGain();this.out.gain.value=.8;const comp=c.createDynamicsCompressor();this.out.connect(comp);comp.connect(c.destination);
@@ -909,12 +917,12 @@ function mkAttract(){return {x:W/2,y:H*.7,rot:0,ph:0,p1:1,p2:2,p3:3,alive:true}}
 function mkDecor(){G.decor=[[.135,.33,.58],[.775,.6,.46],[.255,.66,.38],[.905,.47,.34]].map(([x,y,s],i)=>({hx:x*W,hy:y*H,x:x*W,y:y*H,sc:s,rot:0,p1:i*1.7,p2:i*2.3+1,p3:i*.9+2,back:0}))}
 
 function toIdle(){
-  clearTimers();G.state='idle';G.stars=[];G.score=0;G.n=cfg.n;G.left=cfg.dur;G.fountainUntil=0;G.fireUntil=0;G.confUntil=0;hud.classList.remove('show');
+  MUSIC.stop();clearTimers();G.state='idle';G.stars=[];G.score=0;G.n=cfg.n;G.left=cfg.dur;G.fountainUntil=0;G.fireUntil=0;G.confUntil=0;hud.classList.remove('show');
   $('#reveal').classList.remove('play');idleText();show('idle');G.idleT=now();G.sleigh=null;G.sleighT=now()+6;mkDecor();
   G.attract=cfg.start==='throw'?mkAttract():null;pushStatus(true)}
 function startGame(){
   if(G.state==='countdown'||G.state==='play'||G.state==='finish')return;
-  A.unlock();clearTimers();$('#reveal').classList.remove('play');
+  A.unlock();MUSIC.stop();clearTimers();$('#reveal').classList.remove('play');
   G.n=cfg.n;G.dur=cfg.dur;G.left=G.dur;G.score=0;G.lastWarn=-1;G.attract=null;G.fountainUntil=0;G.fireUntil=0;G.confUntil=0;
   layout();buildStarSprites();buildSlots();setTimer(G.dur);timerEl.classList.remove('warn');
   G.state='countdown';makeStars();hud.classList.add('show');show('count');
@@ -946,7 +954,7 @@ function win(){
   if(G.state!=='finish')return;G.state='win';rollDay();stats.games++;stats.wins++;saveStats();refreshStats();
   [...slotsEl.children].forEach((e,i)=>{e.style.animationDelay=(i*.08)+'s';e.classList.add('cheer')});
   msg([['cz gold msgBig',`${G.n}/${G.n}`],['msgSub','All stars hit! Santa has a gift for you']]);
-  A.win();G.fireUntil=now()+3;G.nextFire=0;G.fireHi=false;G.confUntil=now()+12;
+  MUSIC.play(()=>A.win());G.fireUntil=now()+3;G.nextFire=0;G.fireHi=false;G.confUntil=now()+12;
   later(3400,()=>reveal(false));pushStatus(true)}
 function prizeSrc(k){return prizeLocal[k]||blobUrl(cfg[k])}
 function setPrizeCard(small){
@@ -1005,7 +1013,7 @@ function tick(){
       if(hotOn&&Math.random()<dt*9){const a=Math.random()*TAU,d=R*rnd(.5,1.5);add({k:'flare',x:s.x+Math.cos(a)*d,y:s.y+Math.sin(a)*d,s:R*rnd(.3,.7),life:rnd(.25,.45),rot:rnd(0,1)})}}
     if(!s.alive&&!s.burst&&s.hitT&&!s.sink){const e=t-s.hitT;
       if(!s.landed&&e>=BALL_T){s.landed=true;G.stop0=t;G.stop1=s.hitT+s.burstAt;A.hit(s.idx,s.fin);add({k:'glow',x:s.x,y:s.y,r0:R*.6,r1:R*2.2,life:.22,sp:SP.white});shake(3,.1)}
-      if(e>=s.burstAt){s.burst=true;burst(s.x,s.y,R,{big:s.fin,rot:s.rot});shake(s.fin?10:7,s.fin?.42:.26);flash(s.fin?.18:.1,s.fin?.5:.22);G.pulseT=t}}}
+      if(e>=s.burstAt){s.burst=true;burst(s.x,s.y,Math.max(R,60),{big:s.fin,rot:s.rot});shake(s.fin?10:7,s.fin?.42:.26);flash(s.fin?.18:.1,s.fin?.5:.22);G.pulseT=t}}}
   if(G.fountainUntil>t){const pal=PAL[G.fpal];for(let i=0;i<6;i++){const sd=i%2?1:-1;spark(G.fx0+sd*G.fw*rnd(.42,.52),G.fy0,sd*U*rnd(1.2,3.4),-U*rnd(4,8),{drag:.8,g:U*7,life:rnd(1,1.8),s:U*rnd(.025,.06),c:pal.c[i%pal.c.length],sp:pal.sp})}
     if(Math.random()<.25){const sd=Math.random()<.5?1:-1;add({k:'flare',x:G.fx0+sd*G.fw*rnd(.55,1.2),y:G.fy0-rnd(0,1)*U*3,s:U*rnd(.3,.7),life:.5,rot:rnd(0,1)})}}
   if(G.fireUntil>t&&t>=G.nextFire){G.nextFire=t+rnd(.27,.45);const pal=FWP[G.fireN++%4];
@@ -1082,7 +1090,7 @@ function applyCfg(c,fromRemote){
   const prev=cfg;cfg=sanitize(c);saveCfg();
   for(const [k] of PK)if(cfg[k]!==prev[k]&&fromRemote&&prizeLocal[k]){try{URL.revokeObjectURL(prizeLocal[k])}catch(e){}prizeLocal[k]=''}
   if(cfg.size!==prev.size){layout();buildStarSprites()}
-  $('#bSound').textContent=cfg.sound?'Sound on':'Sound off';
+  $('#bSound').textContent=cfg.sound?'Sound on':'Sound off';if(!cfg.sound)MUSIC.stop();
   $('#opbar').style.display=cfg.opbtn?'':'none';$('#hint').style.display=cfg.opbtn?'':'none';
   if(G.state==='idle'){idleText();G.attract=cfg.start==='throw'?(G.attract||mkAttract()):null}
   if(G.state==='reveal')$('#prizeName').textContent=cfg.prize||DEF.prize;

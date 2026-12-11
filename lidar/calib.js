@@ -74,8 +74,8 @@ function fitSimilarity(pts, mirror) {
     zz += x * x + y * y;
   }
   if (!(zz > 1e-9)) return null;
-  const ar = re / zz, ai = im / zz;
-  const matrix = [ar, -ai * s, mu - (ar * mx - ai * my), ai, ar * s, mv - (ai * mx + ar * my)];
+  const aRe = re / zz, aIm = im / zz;
+  const matrix = [aRe, -aIm * s, mu - (aRe * mx - aIm * my), aIm, aRe * s, mv - (aIm * mx + aRe * my)];
   return { matrix, sse: sse(matrix, pts) };
 }
 

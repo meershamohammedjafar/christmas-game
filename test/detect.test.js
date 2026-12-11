@@ -220,6 +220,26 @@ test('background: saved and loaded, it makes the same decisions', () => {
   }
   assert.equal(Background.fromJSON(null), null);
   assert.equal(Background.fromJSON({ v: 2 }), null);
+  // A return rate just over 0.9 is steady, and stays steady after a save (whole per cent
+  // made it 0.9, unsteady, and changed the margins on every restart).
+  const base = Array.from(bg.weak);
+  let j = -1;
+  for (let k = 0; k < bg.p5.length && j < 0; k++) {
+    if (!(bg.p5[k] > 0) || bg.rate[k] < 0.95) continue;
+    const keep = bg.rate[k];
+    bg.rate[k] = 0.89; bg._raster();
+    if (Array.from(bg.weak).some((v, i) => v !== base[i])) j = k;
+    bg.rate[k] = keep; bg._raster();
+  }
+  assert.ok(j >= 0, 'a direction whose rate decides a weak cell');
+  bg.rate[j] = 0.903; bg._raster();
+  assert.deepEqual(Array.from(bg.weak), base);
+  const again = Background.fromJSON(JSON.parse(JSON.stringify(bg.toJSON())));
+  assert.deepEqual(Array.from(again.weak), base);
+  assert.deepEqual(Array.from(again.extra), Array.from(bg.extra));
+  // Files from before, with whole per cent, still load.
+  const old = bg.toJSON(); old.rate = old.rate.map(Math.round);
+  assert.equal(Background.fromJSON(old).ready, true);
 });
 
 test('background: a beam that straddles an edge is not foreground', () => {

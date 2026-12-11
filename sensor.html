@@ -198,7 +198,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:13px;color:var(--soft);
       <details>
         <summary>The wall screen</summary>
         <p>The sensor is calibrated for the picture exactly as the wall browser shows it. If the browser window later has another size (no longer full screen, a toolbar showing, another zoom), every hit lands beside the ball. This page then shows a red warning at the top.</p>
-        <p>So the wall PC must always start the browser the same way. Double-click <b>start.bat</b> in the game's folder on the wall PC: it starts the server and opens the wall browser (Edge, or Chrome where it is installed) in kiosk mode, which is always full screen, with sound allowed. To restart only the browser, press Alt+F4 on the wall and double-click start.bat again. On the wall PC, open only this page and the remote in other windows, never a second copy of the game (<span id="kioskPort">8080</span>) or of the set-up page.</p>
+        <p>So the wall PC must always start the browser the same way. Double-click <b>start.bat</b> in the game's folder on the wall PC: it starts the server and opens the wall browser (Edge, or Chrome where it is installed) in kiosk mode, which is always full screen, with sound allowed. To restart only the browser, press Alt+F4 on the wall and double-click start.bat again. On the wall PC, open only this page and the remote in other windows, never a second copy of the game (http://localhost:<span id="kioskPort">8080</span>) or of the set-up page.</p>
         <p class="dimtext">Put a shortcut to start.bat in the Windows Startup folder, and set the display to 2000 × 800. The set-up page appears on top of the game without leaving it, so the picture cannot change between calibrating and playing. If you change the display or the browser, calibrate again.</p>
       </details>
     </section>
@@ -408,6 +408,7 @@ function miniMap() {
 const HINTS = {
   'two-objects': 'Two things are touching the wall. Only the ball may touch it.',
   'not-seen': 'The sensor does not see the ball there. Press it flat on the wall, on the ring.',
+  'wall-width': 'The sensor sees one thing on the wall, but not where "Wall width" in Settings says this ring is. If the ball is on the ring, measure the picture and correct "Wall width", then start again.',
   'brace-the-probe': 'It keeps moving. Hold the ball steadier, with both hands.',
   'remove-probe': 'Take the ball off the wall so the next target can show.',
   'no-data': 'The sensor has stopped sending. Check its cable.',

@@ -451,6 +451,37 @@ test('calibration: a bad point is flagged in the review and can be redone', () =
   assert.equal(h.cmd({ cmd: 'accept' }).ok, true);
 });
 
+test('calibration: a hold time of 4 s can still capture a target', () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(Object.assign({ dwellTime: 4 }, OLD_WALL)));
+  const world = makeWorld();
+  const h = harness(world, dir);
+  h.step(40);
+  h.cmd({ cmd: 'calibrate', preset: 'reach' });
+  const c = h.until('target', 0);
+  const tg = c.targets[0];
+  world.circles = [ball(tg.u / world.px, tg.v / world.px)];
+  // 4 s plus the 0.3 s start: more than the 90 positions a track keeps.
+  assert.equal(h.until('lift', 0, 8).targets[0].state, 'done');
+});
+
+test('a long throw test is not ended by the idle timeout; a forgotten one is', () => {
+  const world = makeWorld();
+  const h = harness(world);
+  h.calibrate();
+  assert.equal(h.cmd({ cmd: 'test', on: true }).ok, true);
+  assert.equal(h.bridge.wallPage, 'calibrate');
+  const hit = () => h.bridge._hit({ x: 0.5, y: 0.5, u: 1000, v: 400, tSeen: h.t, width: 0.15, range: 2, intensity: 100 }, h.t);
+  // A ball every 10 minutes for 40 minutes: still the throw test.
+  for (let i = 0; i < 4; i++) { h.t += 600; h.bridge.tick(h.t); hit(); }
+  assert.equal(h.bridge.mode, 'test');
+  assert.equal(h.bridge.test.hits, 4);
+  // Then nothing for 21 minutes: back to the game.
+  h.t += 21 * 60; h.bridge.tick(h.t);
+  assert.equal(h.bridge.wallPage, 'game');
+  assert.equal(h.bridge.mode, 'run');
+});
+
 test('calibration fails cleanly when the sensor stops during the background capture', () => {
   const world = makeWorld();
   const h = harness(world);
@@ -1184,6 +1215,43 @@ test('server without a sensor flag behaves as before', async () => {
     assert.ok(await b.wait(() => b.msgs.length >= 1));
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.deepEqual(b.msgs, [{ t: 'status', d: { phase: 'idle' } }]);
+    b.close();
+  } finally {
+    await app.close();
+  }
+});
+
+test('server keeps the wall\'s game settings in a file and hands them to a page that connects', async () => {
+  const dir = tmpDir();
+  const cfgFile = path.join(dir, 'game-settings.json');
+  const cfg = { dur: 45, start: 'throw', prize: 'Teddy bear', prizeAsset: 'prize-abcdef123456.png' };
+  let app = server.start({ port: 0, quiet: true, cfgFile });
+  await new Promise((resolve) => app.server.once('listening', resolve));
+  try {
+    const a = events(app.server.address().port);
+    await a.ready;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(a.of('cfg'), [], 'nothing saved yet, nothing sent');
+    a.close();
+    // A wall that has just started reports its defaults: that is not a change.
+    await request(app.server.address().port, 'POST', '/api/send', { t: 'status', d: { st: { state: 'idle' }, cfg: { dur: 30, prize: 'A surprise gift' } } });
+    assert.equal(fs.existsSync(cfgFile), false);
+    // Changes from the remote are kept, one after the other.
+    await request(app.server.address().port, 'POST', '/api/send', { t: 'cfg', d: { patch: { dur: 45, start: 'throw' }, id: 'a1' } });
+    await request(app.server.address().port, 'POST', '/api/send', { t: 'cfg', d: { patch: { prize: 'Teddy bear', prizeAsset: 'prize-abcdef123456.png' }, id: 'a2' } });
+    await request(app.server.address().port, 'POST', '/api/send', { t: 'status', d: { st: { state: 'idle' }, cfg: { dur: 30, prize: 'A surprise gift' } } });
+    assert.deepEqual(JSON.parse(fs.readFileSync(cfgFile, 'utf8')), cfg);
+  } finally {
+    await app.close();
+  }
+  // A restarted server (and a wall browser that forgot everything) gets them back.
+  app = server.start({ port: 0, quiet: true, cfgFile });
+  await new Promise((resolve) => app.server.once('listening', resolve));
+  try {
+    const b = events(app.server.address().port);
+    await b.ready;
+    assert.ok(await b.wait(() => b.of('cfg').length === 1));
+    assert.deepEqual(b.of('cfg')[0], { patch: cfg });
     b.close();
   } finally {
     await app.close();

@@ -160,6 +160,7 @@ function median(list) {
 function tooFewScans(results) {
   const r = Object.values(results || {})[0];
   if (!r || r.need === undefined) return 'The sensor sent too few scans for a background.';
+  if (r.stopped) return 'The sensor stopped sending during the background capture. Check its power and network cable, then start again.';
   let text = 'The sensor sent too few complete scans for a background: ' + r.scans + ' in ' + r.seconds + ' s, ' + r.need + ' needed.';
   if (r.scansPerS > 0 && r.scansPerS < 28) text += ' It turns at ' + r.scansPerS + ' Hz; set it to 30 Hz in PavoView.';
   if (r.completeShare < 0.95) text += ' ' + Math.round((1 - r.completeShare) * 100) + '% of the scans arrive incomplete: packets are lost on the way. Check the network cable and close other programs.';
@@ -704,7 +705,9 @@ class Bridge extends EventEmitter {
       if (!s.cap) continue;
       const bg = s.cap;
       s.cap = null;
-      const sum = bg.finish(need);
+      // A sensor that stopped sending during the capture (cable pulled) gives no background,
+      // however many scans it sent before.
+      const sum = this._online(s) ? bg.finish(need) : { ok: false, scans: bg._cap ? bg._cap.scans : 0, stopped: true };
       if (!sum.ok) Object.assign(sum, { need, seconds: cap.seconds, scansPerS: r1(s.sps), completeShare: Math.round(s.completeShare * 100) / 100 });
       results[s.id] = sum;
       if (!sum.ok) continue;
@@ -863,17 +866,20 @@ class Bridge extends EventEmitter {
     for (const t of ses.targets) if (t.captures[s.id]) mine.push({ t, c: t.captures[s.id] });
     let tracks = s.dwell.tracks.filter((tr) => scan.stamp - tr.since >= 0.3 && tr.missed <= 1);
     const fit = ses.fits[s.id];
+    let elsewhere = false;           // one probe-sized blob, but not where the wall width says
     if (mine.length === 1) {
       // One point so far: the probe must be the right distance from it.
       const pxPerM = calib.STAGE_W / this.settings.wallWidth;
       const want = Math.hypot(target.u - mine[0].t.u, target.v - mine[0].t.v) / pxPerM;
       const dist = (tr) => Math.hypot(tr.mx - mine[0].c.x, tr.my - mine[0].c.y);
       const near = tracks.filter((tr) => Math.abs(dist(tr) - want) <= 0.06 * want + 0.15);
-      // That distance comes from the wall width setting. If the setting is wrong, nothing is
-      // where it says: then take the one probe-sized blob well away from the first point, and
-      // let the review's width check tell that the setting is off.
-      const away = near.length ? near : tracks.filter((tr) => dist(tr) >= 0.5);
-      tracks = away.length === 1 ? away : near;
+      // That distance comes from the wall width setting. If the setting is somewhat wrong,
+      // nothing is where it says: then take the one probe-sized blob between 0.6 and 1.6
+      // times that far, and let the review's width check tell that the setting is off. A leg
+      // at half the distance (mid wall) is still not taken.
+      const loose = near.length ? near : tracks.filter((tr) => dist(tr) >= 0.6 * want && dist(tr) <= 1.6 * want);
+      tracks = loose.length === 1 ? loose : near;
+      elsewhere = !tracks.length && s.dwell.tracks.filter((tr) => dist(tr) >= 0.5).length === 1;
     } else if (mine.length >= 2 && fit && fit.ok) {
       // A provisional fit says where the target is in the sensor's frame.
       const maps = fit.mirrorDecided === 'undecided' ? [fit.alternatives.plain, fit.alternatives.mirrored] : [fit.matrix];
@@ -888,7 +894,7 @@ class Bridge extends EventEmitter {
     if (tracks.length !== 1) {
       view.progress = 0;
       // Nothing usable for a while: the probe may not reach into the scan plane at all.
-      view.hint = tracks.length > 1 ? 'two-objects' : now - ses.targetAt > 6 ? 'not-seen' : null;
+      view.hint = tracks.length > 1 ? 'two-objects' : now - ses.targetAt > 6 ? (elsewhere ? 'wall-width' : 'not-seen') : null;
       return result;
     }
     const tr = tracks[0];

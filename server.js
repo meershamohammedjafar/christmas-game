@@ -108,8 +108,10 @@ function start(options) {
 
   // The game settings (prize names and images, game time, start mode, sound) live in the wall
   // browser's storage. Edge in kiosk mode forgets that storage when it closes, so the server
-  // keeps the wall's last settings in a file (options.cfgFile) and hands them to every page
-  // that connects; the wall applies them, everything else ignores them.
+  // keeps every change the remote sends ("cfg" messages) in a file (options.cfgFile) and hands
+  // the result to every page that connects; the wall applies it, everything else ignores it.
+  // The wall's own status is not used for this: a freshly started wall reports its defaults
+  // before it has heard anything.
   const cfgFile = o.cfgFile || null;
   let savedCfg = null, savedCfgText = '';
   if (cfgFile) {
@@ -118,8 +120,9 @@ function start(options) {
       if (c && typeof c === 'object' && !Array.isArray(c)) { savedCfg = c; savedCfgText = JSON.stringify(c); }
     } catch (e) { /* none yet */ }
   }
-  function keepCfg(c) {
-    if (!cfgFile || !c || typeof c !== 'object' || Array.isArray(c)) return;
+  function keepCfg(patch) {
+    if (!cfgFile || !patch || typeof patch !== 'object' || Array.isArray(patch)) return;
+    const c = Object.assign({}, savedCfg, patch);
     const text = JSON.stringify(c);
     if (text === savedCfgText || text.length > 8192) return;
     savedCfg = c; savedCfgText = text;
@@ -188,7 +191,8 @@ function start(options) {
         const msg = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
         if (!msg || typeof msg.t !== 'string' || msg.t.length > 40) return send(res, 400, 'application/json', '{"error":"bad message"}');
         const out = { t: msg.t, d: msg.d };
-        if (out.t === 'status') { lastStatus = out; keepCfg(out.d && out.d.cfg); }
+        if (out.t === 'status') lastStatus = out;
+        if (out.t === 'cfg') keepCfg(out.d && out.d.patch);
         broadcast(out);
         return send(res, 200, 'application/json', '{"ok":true}');
       }

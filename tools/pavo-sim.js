@@ -558,8 +558,10 @@ class Follower {
     const press = () => {
       if (this.wanted !== key) return;
       // The probe named on the command line, else the one the server says it expects.
+      // (The server's "tube", a tube or bottle held end-on, is the simulator's cylinder.)
       const kinds = ['ball', 'cylinder', 'fist', 'hand'];
-      const probe = a.probe || (kinds.includes(prompt.probe) ? prompt.probe : 'ball');
+      const asked = prompt.probe === 'tube' ? 'cylinder' : prompt.probe;
+      const probe = a.probe || (kinds.includes(asked) ? asked : 'ball');
       const diameter = a.diameter !== undefined ? pickMid(range(a.diameter)) : (prompt.diameter || 0.15);
       const truth = sim.hold({ u: prompt.u, v: prompt.v, probe, diameter, aimSd: a['aim-sd'] });
       this.holding = { key, id: truth.id };

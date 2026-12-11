@@ -231,6 +231,111 @@ test('the first assumed wall (10 m x 4 m, sensor above the top edge) still works
 });
 
 // ---------------------------------------------------------------------------------------
+// The site as found: the sensor fixed at floor level 0.37 m under the picture, its beam
+// 11 cm in front of the LED face, 9 cm balls. A ball on the wall ends short of the beam.
+
+function siteStand(seed, more) {
+  const o = Object.assign({ diameter: 0.09 }, more);
+  return new study.Stand({
+    seed,
+    world: { crowd: 10, plane: { offset: 0.11 }, scanner: { gridPhase: 'random' } },
+    sensors: [{ sensor: { x: 2.52, below: 0.37, yawDeg: 1.2, mirror: false } }],
+    settings: Object.assign({ ballDiameter: o.diameter, planeOffset: 0.11 }, o.settings),
+  });
+}
+
+test('site: the 9 cm ball is refused as the thing to hold; a 7 cm tube held end-on maps the wall; gentle throws count, hard ones only partly', () => {
+  const s = siteStand(31);
+  try {
+    // The game ball: the session does not start, and says what to hold instead.
+    let cal = s.calibrate({ diameter: 0.09 });
+    assert.equal(cal.ok, false);
+    assert.equal(cal.error, 'probe-cannot-reach');
+    assert.match(s.bridge.status().warnings.find((w) => w.code === 'plane-offset').text, /only seen in flight.*balls of 14 cm or more/);
+    // A tube of 7 cm, entered as such.
+    s.command({ cmd: 'settings', set: { probe: 'tube', probeDiameter: 0.07 } });
+    cal = s.calibrate({ preset: 'full', probe: 'cylinder', diameter: 0.07 });
+    assert.equal(cal.ok, true, JSON.stringify(cal).slice(0, 300));
+    assert.equal(cal.level, 'green', JSON.stringify(cal.review.checks));
+    assert.equal(cal.retries, 0);
+    assert.ok(cal.wall.meanCm < 2.5 && cal.wall.maxCm < 4.5, 'wall error ' + cal.wall.meanCm + ' / ' + cal.wall.maxCm + ' cm');
+    const fit = s.bridge.calibration.sensors['10.10.10.101'].fit;
+    assert.equal(fit.model, 'similarity');
+    assert.ok(Math.abs(fit.sensor.belowBottomM - 0.37) < 0.04, 'sensor ' + fit.sensor.belowBottomM + ' m below');
+    s.wait(1);
+    // Gentle throws are all in the beam long enough.
+    let from = s.time;
+    let throws = study.runThrows(s, { count: 120, boxes: study.REGIONS.wall.boxes, speed: 5, diameter: 0.09 });
+    let sc = study.score(throws, s.hits, from, s.time, s);
+    assert.ok(study.summary(sc).detectedPct >= 95, 'at 5 m/s: ' + study.summary(sc).detectedPct + ' %');
+    assert.equal(sc.double + sc.stray, 0);
+    // Ordinary throws: the ball crosses the beam between two sweeps about one time in three.
+    // No setting changes that; the documents say so, and this bound keeps them honest.
+    from = s.time;
+    throws = study.runThrows(s, { count: 200, boxes: study.REGIONS.wall.boxes, speed: 10, diameter: 0.09 });
+    sc = study.score(throws, s.hits, from, s.time, s);
+    const sum = study.summary(sc);
+    assert.ok(sum.detectedPct >= 55 && sum.detectedPct <= 85, 'at 10 m/s: ' + sum.detectedPct + ' % (seen by the beam: ' + sum.seenPct + ' %)');
+    assert.equal(sc.double, 0, 'no ball counted twice: the merge distance follows the beam distance');
+    assert.equal(sc.stray, 0);
+  } finally {
+    s.close();
+  }
+});
+
+test('site: a ball lying by the floor-level sensor hides part of the wall, and that is reported while it lies there', () => {
+  const s = siteStand(32, { settings: { probe: 'tube', probeDiameter: 0.07 } });
+  try {
+    assert.equal(s.calibrate({ probe: 'cylinder', diameter: 0.07 }).ok, true);
+    const sim = s.sim, sensor = sim.describe().sensor;
+    const hidden = () => s.bridge.status().warnings.find((w) => w.code === 'wall-hidden');
+    // Play: throws, and a hand on the wall for two seconds. Nothing is reported.
+    let worst = 0;
+    for (let i = 0; i < 30; i++) {
+      sim.throwRandom({ at: s.time + 0.3, speed: 6, diameter: 0.09 });
+      s.wait(0.5);
+      if (i % 10 === 9) { sim.clear('throw'); sim.hold({ u: 0.3 + 0.02 * i, v: 0.6, probe: 'hand', at: s.time, seconds: 2 }); s.wait(3.5); }
+      worst = Math.max(worst, s.bridge.hidden ? s.bridge.hidden.percent : 0);
+    }
+    sim.clear('throw');
+    assert.equal(worst, 0);
+    assert.equal(hidden(), undefined);
+    // A 15 cm ball comes to rest on the carpet 20 cm beside the sensor, in the scan plane:
+    // about a tenth of the picture is behind it. It is no hit and no obstruction.
+    const before = s.hits.length;
+    sim.restBall({ x: sensor.x - 0.20, y: sim.floorY - 0.075, z: 0.11, diameter: 0.15 });
+    s.wait(8);
+    assert.equal(s.hits.length, before);
+    const w = hidden();
+    assert.ok(w, 'reported after a few seconds');
+    assert.match(w.text, /hides about \d+% of the wall.*foot of the wall near the sensor/);
+    assert.ok(s.bridge.hidden.percent >= 6 && s.bridge.hidden.percent <= 14, s.bridge.hidden.percent + ' %');
+    assert.equal(s.bridge.status().detecting, true, 'the rest of the wall keeps working');
+    // Picked up: the remark goes away by itself.
+    sim.clear('rest');
+    s.wait(4);
+    assert.equal(hidden(), undefined);
+    // A ball that lay there while the empty wall was measured is part of that measurement:
+    // said as long as that measurement is in use.
+    sim.restBall({ x: sensor.x + 0.25, y: sim.floorY - 0.075, z: 0.11, diameter: 0.15 });
+    s.wait(1);
+    s.command({ cmd: 'background', delay: 0 });
+    s.wait(5);
+    s.command({ cmd: 'game' });
+    s.wait(1);
+    const stored = s.bridge.status().warnings.find((x) => x.code === 'background-hides');
+    assert.ok(stored);
+    assert.match(stored.text, /hid about \d+% of the picture.*measure the empty wall again/);
+    sim.clear('rest');
+    s.command({ cmd: 'background', delay: 0 });
+    s.wait(5);
+    assert.ok(!s.bridge.status().warnings.some((x) => x.code === 'background-hides'));
+  } finally {
+    s.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------
 // Real packets over UDP
 
 test('UDP smoke test: a simulator process sends to a bridge on a free port; scans arrive at 31 per second and balls become hits', { timeout: 40000 }, async () => {

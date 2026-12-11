@@ -75,7 +75,7 @@ const SETTINGS = {
 const NO_DATA_HINTS = [
   'Windows Firewall: allow node.exe on the sensor\'s network.',
   'Another program is using UDP port 2368 (PavoView, the Python tools): close it.',
-  'This PC\'s network card must have the address the sensor sends to (factory setting 10.10.10.100).',
+  'This PC\'s network port for the sensor must have the address the sensor sends to (the one set for it in PavoView; on a new sensor 10.10.10.100). Do not change an address that worked before.',
   'Vendor software may have left the sensor in passive mode: switch the sensor off and on.',
   'Wireshark shows 126-byte packets going to another port: set the destination port back to 2368 in PavoView.',
 ];
@@ -156,6 +156,16 @@ function median(list) {
   return s[s.length >> 1];
 }
 
+// Why a background capture failed, in words, from Bridge._finishCapture's results.
+function tooFewScans(results) {
+  const r = Object.values(results || {})[0];
+  if (!r || r.need === undefined) return 'The sensor sent too few scans for a background.';
+  let text = 'The sensor sent too few complete scans for a background: ' + r.scans + ' in ' + r.seconds + ' s, ' + r.need + ' needed.';
+  if (r.scansPerS > 0 && r.scansPerS < 28) text += ' It turns at ' + r.scansPerS + ' Hz; set it to 30 Hz in PavoView.';
+  if (r.completeShare < 0.95) text += ' ' + Math.round((1 - r.completeShare) * 100) + '% of the scans arrive incomplete: packets are lost on the way. Check the network cable and close other programs.';
+  return text;
+}
+
 // Follows blobs from scan to scan during calibration and tells how long each has held still.
 class Dwell {
   constructor() { this.tracks = []; }
@@ -180,7 +190,9 @@ class Dwell {
         best.xs = [c.x]; best.ys = [c.y]; best.since = t; best.scans = 1; best.restarts++; best.spread = 0;
       } else {
         best.xs.push(c.x); best.ys.push(c.y);
-        if (best.xs.length > 90) { best.xs.shift(); best.ys.shift(); }
+        // Keep the last 90 positions; the scan count drops with them, so the share of scans
+        // that saw the probe (xs.length / scans) stays a share of the same window.
+        if (best.xs.length > 90) { best.xs.shift(); best.ys.shift(); best.scans--; }
         if (bd > best.spread) best.spread = bd;
       }
       best.mx = median(best.xs); best.my = median(best.ys);
@@ -318,6 +330,7 @@ class Bridge extends EventEmitter {
       // Port taken (PavoView still open?) or the bind address is not on this PC yet: say so
       // in the status and keep trying.
       this.sourceState = { state: 'error', error: (err.code || 'ERROR') + ': ' + err.message };
+      this.emit('source-error', err);
       try { sock.close(); } catch (e) { /* not open */ }
       if (this._sock === sock) this._sock = null;
       clearTimeout(this._retry);
@@ -571,7 +584,8 @@ class Bridge extends EventEmitter {
     this.hits.last = { x, y, at: Date.now() };
     this.latency.push(latencyMs);
     if (this.latency.length > 200) this.latency.shift();
-    if (this.mode === 'test') { this.test.hits++; this._testPct(); }
+    // A throw test that runs long is not a forgotten session: keep the idle timeout away.
+    if (this.mode === 'test') { this.test.hits++; this._testPct(); this.lastActivity = this.clock; }
     if (this.mode === 'quiet') this.quiet.hits++;
     this._send('lidar.hit', {
       id: e.id, x, y, u: r1(e.u), v: r1(e.v), mode: this.mode, sensor: e.sensor,
@@ -682,13 +696,16 @@ class Bridge extends EventEmitter {
     this.capture = null;
     const results = {};
     let good = 0;
-    // At least half the scans a healthy sensor sends in that time.
-    const need = Math.max(10, Math.floor(cap.seconds * 15));
+    // Only complete scans count (one lost packet drops a scan), so ask for a sixth of what a
+    // healthy 30 Hz sensor sends: enough for the statistics, and still reachable at 15 Hz with
+    // some packet loss, or at 30 Hz with 5 % of the packets lost.
+    const need = Math.max(10, Math.floor(cap.seconds * 5));
     for (const s of this.sensors.values()) {
       if (!s.cap) continue;
       const bg = s.cap;
       s.cap = null;
       const sum = bg.finish(need);
+      if (!sum.ok) Object.assign(sum, { need, seconds: cap.seconds, scansPerS: r1(s.sps), completeShare: Math.round(s.completeShare * 100) / 100 });
       results[s.id] = sum;
       if (!sum.ok) continue;
       good++;
@@ -758,9 +775,9 @@ class Bridge extends EventEmitter {
     this._nav('calibrate');
     if (background) {
       this.session.phase = this.settings.backgroundDelay > 0 ? 'clear' : 'background';
-      this._startCapture(this.settings.backgroundDelay, (ok) => {
+      this._startCapture(this.settings.backgroundDelay, (ok, results) => {
         if (!this.session) return;
-        if (!ok) return this._calEnd('failed', 'The sensor sent too few scans for a background.');
+        if (!ok) return this._calEnd('failed', tooFewScans(results));
         this._calNext();
       });
     } else {
@@ -850,7 +867,13 @@ class Bridge extends EventEmitter {
       // One point so far: the probe must be the right distance from it.
       const pxPerM = calib.STAGE_W / this.settings.wallWidth;
       const want = Math.hypot(target.u - mine[0].t.u, target.v - mine[0].t.v) / pxPerM;
-      tracks = tracks.filter((tr) => Math.abs(Math.hypot(tr.mx - mine[0].c.x, tr.my - mine[0].c.y) - want) <= 0.06 * want + 0.15);
+      const dist = (tr) => Math.hypot(tr.mx - mine[0].c.x, tr.my - mine[0].c.y);
+      const near = tracks.filter((tr) => Math.abs(dist(tr) - want) <= 0.06 * want + 0.15);
+      // That distance comes from the wall width setting. If the setting is wrong, nothing is
+      // where it says: then take the one probe-sized blob well away from the first point, and
+      // let the review's width check tell that the setting is off.
+      const away = near.length ? near : tracks.filter((tr) => dist(tr) >= 0.5);
+      tracks = away.length === 1 ? away : near;
     } else if (mine.length >= 2 && fit && fit.ok) {
       // A provisional fit says where the target is in the sensor's frame.
       const maps = fit.mirrorDecided === 'undecided' ? [fit.alternatives.plain, fit.alternatives.mirrored] : [fit.matrix];

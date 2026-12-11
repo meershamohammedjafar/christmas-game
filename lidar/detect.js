@@ -291,7 +291,10 @@ class Background {
       v: 1, step: this.step, az0: this.az0, scans: this.scans, capturedAt: this.capturedAt,
       minIntensity: this.minIntensity,
       p5: mm(this.p5), mid: mm(this.mid), spread: mm(this.spread),
-      rate: Array.from(this.rate, (v) => Math.round(v * 100)),
+      // Per cent with two decimals: whole per cent would move a rate just over 0.9 to 0.9,
+      // which counts as unsteady, so a restart changed the margins (files with whole per
+      // cent still read the same way).
+      rate: Array.from(this.rate, (v) => Math.round(v * 10000) / 100),
     };
   }
 

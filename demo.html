@@ -1183,11 +1183,11 @@ function runRemote(){
     r.onPeers(ch=>{const s=ch.peers.filter(p=>!p.isMe||!p.sameTab).filter(p=>p.presence&&p.presence.role==='screen').sort((a,b)=>b.updatedAt-a.updatedAt)[0];
       if(s){setConn('Screen connected','ok');if(s!==scr){scr=s;showStatus(s.presence)}}else{scr=null;setConn('No screen open','bad');$('#rState').textContent='Looking for the screen'}},()=>setConn('Connection lost','bad'))});
   if(SERVER){ // ball sensor line under the game state; only the venue server sends 'lidar', and only when a sensor is switched on
-    const p=document.createElement('p');p.className='note';p.hidden=true;p.innerHTML='<span class="pill"></span> <a href="sensor" style="color:var(--gold);margin-left:6px">Sensor page</a>';$('#rSlots').after(p);
+    const p=document.createElement('p');p.className='note';p.hidden=true;p.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px';p.innerHTML='<span class="pill" style="white-space:normal;border-radius:14px"></span><a href="sensor" style="color:var(--gold)">Sensor page</a>';$('#rSlots').after(p);
     const pill=p.firstChild;let stale=0;
     bus.on('lidar',d=>{if(!d.enabled)return;clearTimeout(stale);stale=setTimeout(()=>{pill.className='pill';pill.textContent='Ball sensor: no news'},5000);
       const busy=d.capture||['calibrate','verify','test','quiet'].includes(d.mode),blocked=(d.obstructions||[]).some(o=>!o.absorbed),moved=d.wall&&d.wall.changed;
-      const [t,c]=d.noData?['offline','bad']:busy?['being set up','']:!d.calibrated?['not calibrated','bad']:moved?['the wall picture changed size, calibrate again','bad']:blocked?['blocked by an object on the wall','bad']:d.detecting?['working','ok']:['not ready','bad'];
+      const [t,c]=d.noData?['offline','bad']:busy?['being set up','']:!d.calibrated?['not calibrated','bad']:moved?['the wall picture changed size','bad']:blocked?['blocked by an object on the wall','bad']:d.detecting?['working','ok']:['not ready','bad'];
       p.hidden=false;pill.className='pill'+(c?' '+c:'');pill.textContent='Ball sensor: '+t})}
   bus.on('_open',()=>bus.emit('hello',{}));
   bus.emit('hello',{});

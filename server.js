@@ -10,7 +10,8 @@
 //                                          impacts into hits; http://<this-pc>:8080/sensor is
 //                                          the technician page, /calibrate the wall page
 //   node server.js --replay <file.pavo>    the same, fed from a recording
-//   --lidar-port <n>, --lidar-data <dir>, --replay-once   see docs/SENSOR.md
+//   --lidar-port <n>, --lidar-data <dir>, --replay-once, --replay-as <sensor address>
+//                                          see docs/SENSOR.md
 'use strict';
 const http = require('http'), fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
 
@@ -72,22 +73,27 @@ function readBody(req, limit) {
 }
 
 // Command line: --lidar [bindAddress] | --replay <file.pavo>, with --lidar-port <n>,
-// --lidar-data <dir> and --replay-once. No sensor flag: no sensor, the server as it always was.
+// --lidar-data <dir>, --replay-once and --replay-as <sensor address>. No sensor flag: no
+// sensor, the server as it always was.
 function parseArgs(argv) {
   const out = { lidar: null };
-  let source = null, dataDir, port;
+  let source = null, dataDir, port, replayAs;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], next = argv[i + 1];
     const value = next !== undefined && !next.startsWith('--') ? next : undefined;
     if (a === '--lidar') { source = { type: 'udp', address: value }; if (value !== undefined) i++; }
     else if (a === '--replay' && value !== undefined) { source = { type: 'replay', file: path.resolve(value) }; i++; }
     else if (a === '--replay-once') { if (source) source.loop = false; else out.once = true; }
+    else if (a === '--replay-as' && value !== undefined) { replayAs = value; i++; }
     else if (a === '--lidar-port' && value !== undefined) { port = Number(value); i++; }
     else if (a === '--lidar-data' && value !== undefined) { dataDir = path.resolve(value); i++; }
   }
   if (source) {
     if (source.type === 'udp' && port) source.port = port;
     if (out.once) source.loop = false;
+    // A recording is replayed under the address of the sensor it was made with, so the
+    // calibration and the empty-wall measurement stored for that sensor apply to it.
+    if (source.type === 'replay' && replayAs) source.id = replayAs;
     out.lidar = { source, dataDir };
   }
   return out;
@@ -215,6 +221,8 @@ function start(options) {
       const src = bridge.source;
       console.log('\n  Ball sensor:             ' + (src.type === 'replay' ? 'replaying ' + src.file : 'listening on UDP ' + (src.address || '0.0.0.0') + ':' + src.port));
       for (const ip of ips) console.log('  Sensor page (technician): http://' + ip + ':' + shown + '/sensor');
+      // The calibration holds for one window size only, so the wall browser must always open the same way.
+      console.log('  Wall browser:            chrome --kiosk --autoplay-policy=no-user-gesture-required http://localhost:' + shown);
     }
     console.log('\nKeep this window open. Phones must be on the same Wi-Fi as this PC.\n');
   });

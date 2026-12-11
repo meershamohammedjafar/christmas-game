@@ -309,7 +309,7 @@ class Runner {
       });
       next(1);
     } else if (name === 'hold') {
-      const uv = (a.at || '0.5,0.8').split(',').map(Number);
+      const uv = (a.at || '0.5,0.5').split(',').map(Number);
       this.at(1, () => sim.hold({ u: uv[0], v: uv[1], probe: a.probe, diameter: pickMid(throwSpec.diameter), seconds: a.hold, aimSd: a['aim-sd'] }));
     } else if (name === 'rest') {
       const u = Number((a.at || '0.5').split(',')[0]);

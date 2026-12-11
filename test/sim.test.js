@@ -722,6 +722,202 @@ test('people beyond the wall edge appear outside the wall rectangle only', () =>
 });
 
 // ---------------------------------------------------------------------------------------
+// The venue world (the default): 5 m x 2 m wall, sensor under the bottom centre looking up
+
+// The venue with nothing uncertain in it.
+const VENUE = { beam: 'ideal', noise: false, shake: false, scanner: { periodJitter: 0, tickJitter: 0 } };
+
+// Range the scan reports at one azimuth (0 = no return).
+function rangeAt(scan, az) {
+  for (let i = 0; i < scan.n; i++) if (scan.az[i] === az) return scan.dist[i];
+  return 0;
+}
+
+test('venue: the default world is the 5 m x 2 m wall with the sensor under the bottom centre, looking up', () => {
+  const sim = new Simulator({ seed: 1 });
+  const d = sim.describe();
+  assert.equal(d.world, 'stage');
+  assert.deepEqual([d.wall.width, d.wall.height], [5, 2]);
+  assert.ok(Math.abs(d.wall.floorY - 2.4) < 1e-9, 'the stage floor is 0.4 m under the picture');
+  assert.equal(d.sensor.mount, 'bottom');
+  assert.ok(Math.abs(d.sensor.x - 2.5) < 1e-9 && Math.abs(d.sensor.y - 2.18) < 1e-9 && Math.abs(d.sensor.z - 0.10) < 1e-9);
+  // Front (+y) points up the wall; with the unit's top towards the players its +x is the wall's left.
+  const up = sim.wallToSensor(2.5, 1.18);
+  assert.ok(Math.abs(up.x) < 1e-9 && Math.abs(up.y - 1) < 1e-9 && Math.abs(up.az - 18000) < 1e-6);
+  const left = sim.wallToSensor(1.5, 2.18);
+  assert.ok(Math.abs(left.x - 1) < 1e-9 && Math.abs(left.y) < 1e-9);
+  const back = sim.sensorToWall(left.x, left.y);
+  assert.ok(Math.abs(back.x - 1.5) < 1e-9 && Math.abs(back.y - 2.18) < 1e-9 && Math.abs(back.u - 0.3) < 1e-9);
+  // The other way up, +x is the wall's right.
+  const flipped = new Simulator({ seed: 1, sensor: { mirror: true } }).wallToSensor(1.5, 2.18);
+  assert.ok(Math.abs(flipped.x + 1) < 1e-9 && Math.abs(flipped.y) < 1e-9);
+  // Farthest picture corners: hypot(2.5, 2.18) = 3.317 m; the bottom centre is 0.18 m away.
+  assert.ok(Math.abs(sim.wallToSensor(0, 0).dist - Math.hypot(2.5, 2.18)) < 1e-9);
+  assert.ok(Math.abs(sim.wallToSensor(2.5, 2).dist - 0.18) < 1e-9);
+  // Every picture point is inside the 270 degree field of view.
+  for (const [x, y] of [[0, 0], [5, 0], [0, 2], [5, 2], [2.5, 2]]) {
+    const az = sim.wallToSensor(x, y).az;
+    assert.ok(az > pavo.FOV_MIN + 3000 && az < pavo.FOV_MAX - 3000, 'azimuth ' + az);
+  }
+  assert.throws(() => new Simulator({ world: 'nowhere' }), /unknown world/);
+  assert.throws(() => new Simulator({ sensor: { mount: 'side' } }), /unknown sensor mount/);
+});
+
+test('venue: canopy above, loudspeakers at the sides, stage floor below, at the ranges geometry gives', () => {
+  const sim = new Simulator(Object.assign({ seed: 2 }, VENUE));
+  const scan = scansUntil(sim, 0.2).pop();
+  const grid = (az) => onGrid(az, 72, 48);
+  const dir = (az) => (az / 100 - 180) * DEG;
+  // Straight up: the canopy, 4 cm above the top edge.
+  let az = grid(18000);
+  assert.ok(Math.abs(rangeAt(scan, az) - 2.22 / Math.cos(dir(az))) < 0.003, 'canopy at ' + rangeAt(scan, az));
+  // Level with the sensor, to the wall's left (sensor +x): the subwoofer's face 2 cm outside the picture.
+  az = grid(27000);
+  assert.ok(Math.abs(rangeAt(scan, az) - 2.52 / Math.sin(dir(az))) < 0.003, 'subwoofer at ' + rangeAt(scan, az));
+  az = grid(9000);
+  assert.ok(Math.abs(rangeAt(scan, az) - 2.52 / Math.abs(Math.sin(dir(az)))) < 0.003, 'right subwoofer at ' + rangeAt(scan, az));
+  // 30 degrees below level: the stage floor, 0.22 m under the sensor.
+  az = grid(30000);
+  assert.ok(Math.abs(rangeAt(scan, az) - 0.22 / Math.sin(dir(az) - Math.PI / 2)) < 0.003, 'floor at ' + rangeAt(scan, az));
+  // 20 degrees above level on the left: over the subwoofer, onto the column speaker's face
+  // (x = -0.25 m, from 0.75 m to 1.6 m above the picture's bottom edge).
+  az = grid(25000);
+  const a = dir(az);
+  assert.ok(Math.abs(rangeAt(scan, az) - 2.75 / Math.sin(a)) < 0.003, 'column speaker at ' + rangeAt(scan, az));
+  // Nothing in the empty scene lies inside the picture.
+  for (let i = 0; i < scan.n; i++) {
+    const w = sim.sensorToWall(scan.x[i], scan.y[i]);
+    assert.ok(w.x < -0.015 || w.x > 5.015 || w.y < -0.03 || w.y > 2.015, 'background inside the picture at ' + w.x.toFixed(2) + ', ' + w.y.toFixed(2));
+  }
+  // 5 degrees above level: over the subwoofer onto the pole (x = -0.30 m). Without the
+  // speakers the same beam reaches the side wall a metre out; higher up that wall is the
+  // rack's glass front, which returns nothing.
+  az = grid(26500);
+  assert.ok(Math.abs(rangeAt(scan, az) - 2.80 / Math.sin(dir(az))) < 0.003, 'pole at ' + rangeAt(scan, az));
+  const bare = scansUntil(new Simulator(Object.assign({ seed: 2, venue: { speakers: false } }, VENUE)), 0.2).pop();
+  assert.ok(Math.abs(rangeAt(bare, az) - 3.5 / Math.sin(dir(az))) < 0.003, 'side wall at ' + rangeAt(bare, az));
+  assert.equal(rangeAt(bare, grid(25000)), 0, 'glass');
+});
+
+test('venue: the dark canopy returns over the picture, comes and goes past its corners, and can be switched off', () => {
+  const sim = new Simulator({ seed: 4 });
+  const count = new Map();
+  let scans = 0;
+  sim.run(3, (scan) => { scans++; for (let i = 0; i < scan.n; i++) count.set(scan.az[i], (count.get(scan.az[i]) || 0) + 1); });
+  const rate = (az) => (count.get(onGrid(az, 72, 48)) || 0) / scans;
+  assert.ok(rate(18000) > 0.98, 'straight up: ' + rate(18000));
+  assert.ok(rate(Math.round(sim.wallToSensor(0.3, -0.04).az)) > 0.95, 'over the picture near its corner');
+  // 0.3 m past the top-left corner the beam meets the canopy at 3.6 m and 52 degrees off
+  // square: at the limit of what a 10 m class sensor gets back from a 4 % surface.
+  const corner = Math.round(sim.wallToSensor(-0.3, -0.04).az);
+  assert.ok(rate(corner) > 0.1 && rate(corner) < 0.9, 'past the corner: ' + rate(corner));
+  const none = scansUntil(new Simulator({ seed: 4, venue: { canopy: 0 } }), 0.3).pop();
+  assert.equal(rangeAt(none, onGrid(18000, 72, 48)), 0, 'no canopy, no return');
+  // A longer-range sensor model sees it everywhere.
+  const strong = new Simulator({ seed: 4, sensor: { model: '30H' } });
+  const seen = new Map();
+  let n = 0;
+  strong.run(2, (scan) => { n++; for (let i = 0; i < scan.n; i++) seen.set(scan.az[i], (seen.get(scan.az[i]) || 0) + 1); });
+  assert.ok((seen.get(onGrid(corner, 72, 48)) || 0) / n > 0.98);
+});
+
+test('venue: a ball lying on the stage floor is below the sensor and hides nothing of the picture', () => {
+  const empty = scansUntil(new Simulator(Object.assign({ seed: 6 }, VENUE)), 0.2).pop();
+  const sim = new Simulator(Object.assign({ seed: 6 }, VENUE));
+  const truth = sim.restBall({ u: 0.3 });
+  assert.ok(Math.abs(truth.y - (2.4 - 0.075)) < 1e-9 && truth.y > 2.18, 'it lies under the sensor\'s level');
+  const scan = scansUntil(sim, 0.2).pop();
+  assert.ok(truth.points > 5, 'the sensor does see it');
+  let changed = 0;
+  for (let i = 0; i < scan.n; i++) {
+    const before = rangeAt(empty, scan.az[i]);
+    if (Math.abs(before - scan.dist[i]) < 1e-9) continue;
+    changed++;
+    // Every direction it changes points below the picture's bottom edge.
+    const w = sim.sensorToWall(scan.x[i], scan.y[i]);
+    assert.ok(w.y > 2.18, 'changed direction ends at y = ' + w.y.toFixed(3));
+    assert.ok(Math.abs(w.x - 1.5) < 0.09 && w.y < 2.4);
+  }
+  assert.ok(changed >= 3);
+});
+
+test('venue: a ball on the wall just above the sensor fills a wide angle; one on the sensor blanks it', () => {
+  const sim = new Simulator(Object.assign({ seed: 7 }, VENUE, { gravity: 0 }));
+  // Held 0.30 m straight above the sensor (centre 0.075 m off the wall, plane at 0.10 m).
+  sim.hold({ x: 2.5, y: 1.88, probe: 'ball', holder: 'stick', aimSd: 0, tremor: 0, at: 0 });
+  const scan = scansUntil(sim, 0.6).pop();
+  // The plane cuts the ball in a circle of radius sqrt(0.075^2 - 0.025^2) = 0.0707 m.
+  const half = Math.asin(0.0707 / 0.30) / DEG;
+  let n = 0, nearest = Infinity;
+  for (let i = 0; i < scan.n; i++) {
+    const a = scan.az[i] / 100 - 180;
+    if (Math.abs(a) < half + 1 && scan.dist[i] < 0.5) { n++; nearest = Math.min(nearest, scan.dist[i]); }
+  }
+  assert.ok(Math.abs(n - 2 * half / 0.48) <= 2, n + ' beams on the ball, geometry says ' + (2 * half / 0.48).toFixed(1));
+  assert.ok(Math.abs(nearest - (0.30 - 0.0707)) < 0.004, 'nearest point at ' + nearest);
+
+  // A ball pressed over the sensor itself: closer than the 9 cm minimum range in every direction.
+  const covered = new Simulator(Object.assign({ seed: 7 }, VENUE));
+  covered.restBall({ x: 2.5, y: 2.18, z: 0.10, diameter: 0.15 });
+  assert.equal(scansUntil(covered, 0.2).pop().n, 0, 'no direction returns anything');
+});
+
+test('venue: an impact beside the sensor shakes it far more than the same impact a metre away', () => {
+  const swing = (x, y) => {
+    const sim = new Simulator({ seed: 9, beam: 'ideal', noise: false, scanner: { periodJitter: 0, tickJitter: 0 } });
+    const before = scansUntil(sim, 0.3).pop();
+    sim.throwBall({ x, y, at: 0.5, speed: 10, diameter: 0.15 });
+    // The canopy is a straight line 2.22 m up: seen 30 to 45 degrees off the vertical its
+    // range changes by 1.5 to 3 m per radian the sensor turns.
+    let worst = 0;
+    for (const scan of scansUntil(sim, 0.75)) {
+      if (scan.stamp < 0.52) continue;
+      for (let i = 0; i < scan.n; i++) {
+        const a = Math.abs(scan.az[i] / 100 - 180);
+        if (a < 30 || a > 45) continue;
+        const d = Math.abs(scan.dist[i] - rangeAt(before, scan.az[i]));
+        if (rangeAt(before, scan.az[i]) > 0 && d < 0.2 && d > worst) worst = d;
+      }
+    }
+    return worst;
+  };
+  // 0.05 degrees (times 0.5 to 1.5) for a 15 cm ball at 10 m/s far from the sensor: 4 mm at most.
+  const far = swing(4.4, 1.0), near = swing(2.5, 1.95);
+  assert.ok(far < 0.006, 'far impact moves the canopy by ' + (far * 1000).toFixed(1) + ' mm');
+  assert.ok(near > 2.5 * far && near > 0.005, 'near impact: ' + (near * 1000).toFixed(1) + ' mm against ' + (far * 1000).toFixed(1) + ' mm');
+});
+
+test('venue: passers-by cross the plane beyond the loudspeakers, never inside the picture', () => {
+  const crowd = new Simulator({ seed: 3, crowd: 60 });
+  crowd.run(30);
+  const walkers = crowd.truth.filter((r) => r.kind === 'walker');
+  assert.ok(walkers.length >= 10);
+  assert.ok(walkers.every((r) => r.x < -0.7 || r.x > 5.7));
+  assert.ok(walkers.filter((r) => r.x > 5).length > walkers.filter((r) => r.x < 0).length, 'the right side is the open one');
+});
+
+test('the first assumed world is still there by name, and the two differ as described', () => {
+  const old = new Simulator({ world: 'top10x4', seed: 1 }).describe();
+  assert.equal(old.world, 'top10x4');
+  assert.deepEqual([old.wall.width, old.wall.height], [10, 4]);
+  assert.equal(old.sensor.mount, 'top');
+  assert.ok(Math.abs(old.sensor.x - 5) < 1e-9 && Math.abs(old.sensor.y + 0.25) < 1e-9);
+  assert.ok(Math.abs(old.wall.floorY - 4.1) < 1e-9);
+  // Options still win over the world.
+  const custom = new Simulator({ world: 'top10x4', wall: { width: 8 }, sensor: { above: 0.4 } }).describe();
+  assert.equal(custom.wall.width, 8);
+  assert.equal(custom.wall.height, 4);
+  assert.ok(Math.abs(custom.sensor.y + 0.4) < 1e-9);
+  // Clearing only the balls that landed a while ago leaves the one in the air.
+  const sim = new Simulator({ seed: 2 });
+  sim.throwBall({ u: 0.5, v: 0.5, at: 0.3 });
+  sim.run(1.0);
+  sim.throwBall({ u: 0.2, v: 0.5, at: 1.3 });
+  sim.clear('throw', 1.0);
+  assert.deepEqual(sim.objects.filter((o) => o.kind === 'throw').map((o) => o.truth.tContact), [1.3]);
+});
+
+// ---------------------------------------------------------------------------------------
 // Command line
 
 test('the calibration adapter reads the target to touch from a server message', () => {
@@ -759,6 +955,12 @@ test('command line options are checked', () => {
   assert.equal(o.scanner.pointsPerRev, 1500);
   assert.equal(o.beam, 'pessimistic');
   assert.equal(o.noise, false);
+  const venue = tool.simOptions(tool.parseArgs(['--world', 'top10x4', '--sensor-below', '0.15', '--canopy', '0', '--width', '6', '--height', '2.4']));
+  assert.equal(venue.world, 'top10x4');
+  assert.equal(venue.sensor.below, 0.15);
+  assert.deepEqual(venue.venue, { canopy: 0 });
+  assert.deepEqual([venue.wall.width, venue.wall.height], [6, 2.4]);
+  assert.equal(new Simulator(tool.simOptions(tool.parseArgs([]))).describe().world, 'stage');
   const bad = spawnSync(process.execPath, [CLI, '--scenario', 'nonsense', '--control', 'off'], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /unknown scenario/);

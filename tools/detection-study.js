@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 // Detection study: how many thrown balls does the bridge turn into hits, how often does it
-// count one ball twice, how far off is the position, and how many hits appear when nobody
-// threw anything.
+// count one ball twice, how far off is the position, how late is the hit, and how many hits
+// appear when nobody threw anything at the picture.
 //
 // Nothing here is measured on hardware. The sensor is lidar/sim.js (a virtual wall with
 // balls, hands and passers-by, producing the sensor's real packets); everything after the
@@ -11,7 +11,11 @@
 // a ball on each target, and its hit messages are compared with the simulator's ground
 // truth. No transform is ever taken from the simulator's geometry.
 //
-//   node tools/detection-study.js                      the whole study (several minutes)
+// The world is the venue: a 5 m x 2 m wall 0.4 m above a stage floor, one sensor under the
+// bottom edge at the centre looking up (see lidar/sim.js). One part of the study repeats a
+// row on the first assumed wall (10 m x 4 m, sensor above the top edge) for comparison.
+//
+//   node tools/detection-study.js                      the whole study (about 25 minutes on 4 cores)
 //   node tools/detection-study.js --quick              a tenth of the throws, to see it work
 //   node tools/detection-study.js --out docs/detection-study.md
 //                                                      also write the tables into that file,
@@ -19,7 +23,7 @@
 //   --throws n      throws per cell of the main table (default 500)
 //   --hours h       length of each empty-scene run (default 1)
 //   --jobs n        worker processes (default: CPU cores, at most 8)
-//   --only a,b      parts to run: calibration, table, wall, sensors, variants, false
+//   --only a,b      parts to run: calibration, table, offsets, wall, sensors, variants, false
 //   --seed n        same seed, same study (default 1)
 //   --json file     write every number as JSON as well
 //
@@ -35,22 +39,34 @@ const pavo = require('../lidar/pavo.js');
 const { Simulator, makeRandom } = require('../lidar/sim.js');
 const { Bridge } = require('../lidar/bridge.js');
 
-const WALL_W = 5;       // metres; the simulator's wall and the stage's 2000 x 800 px
-const WALL_H = 2;
-
 // Wall regions of the main table, as boxes [u0, u1, v0, v1] (fractions across and down).
-// The sensor hangs over the top centre, so "near" is a metre or two from it and the bottom
-// corners are the far end (5 to 6.3 m). All three stay above the bottom ignore strip.
+// The sensor sits under the bottom centre, so "above the sensor" is 0.2 to 1.1 m from it,
+// the top corners are the far end (2.7 to 3.3 m) and the bottom corners are seen at a
+// grazing angle along the bottom edge.
 const REGIONS = {
-  near: { label: 'near the sensor', boxes: [[0.35, 0.65, 0.03, 0.30]] },
-  centre: { label: 'centre', boxes: [[0.30, 0.70, 0.35, 0.70]] },
-  corners: { label: 'bottom corners', boxes: [[0.02, 0.14, 0.70, 0.92], [0.86, 0.98, 0.70, 0.92]] },
+  near: { label: 'above the sensor', boxes: [[0.38, 0.62, 0.60, 0.98]] },
+  centre: { label: 'centre', boxes: [[0.25, 0.75, 0.15, 0.60]] },
+  top: { label: 'top corners', boxes: [[0.02, 0.14, 0.02, 0.30], [0.86, 0.98, 0.02, 0.30]] },
+  bottom: { label: 'bottom corners', boxes: [[0.02, 0.14, 0.75, 0.98], [0.86, 0.98, 0.75, 0.98]] },
   wall: { label: 'whole wall', boxes: [[0.02, 0.98, 0.02, 0.98]] },
 };
+const TABLE_REGIONS = ['near', 'centre', 'top', 'bottom'];
 
-const DIAMETERS = [0.065, 0.10, 0.15, 0.20];
+const DIAMETERS = [0.07, 0.10, 0.12, 0.15];
 const SPEEDS = [5, 10, 15, 20];
-const OFFSETS = [0.03, 0.06, 0.10, 0.15];
+const OFFSETS = [0.03, 0.055, 0.08, 0.095, 0.115, 0.135, 0.15];
+const BALLS = [0.07, 0.10, 0.12, 0.15, 0.20];           // what a technician may have at hand
+
+// The plane offset the rule of thumb asks for: 0.78 ball diameters, on the 5 mm
+// (5.5, 8, 9.5 and 11.5 cm for the four balls).
+const ruleOffset = (d) => Math.round(0.78 * d * 200) / 200;
+
+// The two walls. `settings` is what the technician would enter for that wall; the venue is
+// what the bridge's defaults describe.
+const VENUES = {
+  stage: { world: 'stage', settings: {} },
+  top10x4: { world: 'top10x4', settings: { wallWidth: 10, wallHeight: 4, wallBottom: 0.1, bottomStrip: null } },
+};
 
 // ---------------------------------------------------------------------------------------
 // Stand: one or two simulated sensors looking at the same wall, and the real bridge, on one
@@ -59,7 +75,7 @@ const OFFSETS = [0.03, 0.06, 0.10, 0.15];
 class Stand {
   // options:
   //   seed       everything random follows from it
-  //   world      simulator options shared by all sensors (plane, beam, noise, crowd, ...)
+  //   world      simulator options shared by all sensors (world, plane, beam, noise, crowd, ...)
   //   sensors    one entry per sensor: { id, sensor: {...}, scanner: {...} } (default: one)
   //   settings   bridge settings to apply before anything else
   //   dataDir    where the bridge keeps its files (default: a temporary folder, removed by close())
@@ -79,6 +95,8 @@ class Stand {
       buf: Buffer.alloc(pavo.PACKET_SIZE),
     }));
     this.sim = this.sims[0].sim;
+    this.W = this.sim.W;                   // wall size in metres
+    this.H = this.sim.H;
     this.ownDir = !o.dataDir;
     this.dir = o.dataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'lidar-study-'));
     this.bridge = new Bridge({ dataDir: this.dir, source: { type: 'none' } });
@@ -185,6 +203,11 @@ class Stand {
     return out;
   }
 
+  // Staff collect the balls lying about (those that landed more than `age` seconds ago).
+  collect(age) {
+    this.each((sim) => sim.clear('throw', this.time - (age === undefined ? 2 : age)));
+  }
+
   close() {
     this.bridge.stop();
     if (this.ownDir) fs.rmSync(this.dir, { recursive: true, force: true });
@@ -197,10 +220,10 @@ function wallError(sim, matrix) {
   const errs = [];
   for (let i = 0; i <= 20; i++) {
     for (let j = 0; j <= 8; j++) {
-      const X = WALL_W * i / 20, Y = WALL_H * j / 8;
+      const X = sim.W * i / 20, Y = sim.H * j / 8;
       const p = sim.wallToSensor(X, Y);
       const u = matrix[0] * p.x + matrix[1] * p.y + matrix[2], v = matrix[3] * p.x + matrix[4] * p.y + matrix[5];
-      errs.push(Math.hypot(u / 2000 * WALL_W - X, v / 800 * WALL_H - Y) * 100);
+      errs.push(Math.hypot(u / 2000 * sim.W - X, v / 800 * sim.H - Y) * 100);
     }
   }
   errs.sort((a, b) => a - b);
@@ -223,15 +246,17 @@ function round(v, digits) {
 
 // Throw `count` balls, one every `every` seconds (with a random shift, so the moment of
 // impact has no fixed relation to the sensor's rotation), each at a random point of one of
-// the boxes. Returns the ground-truth records, one list per throw (one entry per sensor).
+// the boxes. Every 40 throws the balls lying about are collected, as staff do between
+// games. Returns the ground-truth records, one list per throw (one entry per sensor).
 //   spec: { count, every, boxes, speed, diameter, incidence, restitution, contact, settle }
 function runThrows(stand, spec) {
-  const every = spec.every || 1;
+  const every = spec.every || 0.5;
   const t0 = stand.time + 0.6;
   const throws = [];
   for (let i = 0; i < spec.count; i++) {
     const at = t0 + (i + 0.8 * stand.rnd()) * every;
     stand.run(at - 0.55);                                 // the ball is created just before it arrives
+    if (i % 40 === 39) stand.collect();
     const box = spec.boxes[i % spec.boxes.length];
     const made = stand.each((sim) => sim.throwRandom({
       at, u: [box[0], box[1]], v: [box[2], box[3]], speed: spec.speed, diameter: spec.diameter,
@@ -243,8 +268,8 @@ function runThrows(stand, spec) {
   return throws;
 }
 
-// Compare hits with throws.
-//   detected   a hit within 0.75 m of the point of first contact, between 0.15 s before the
+// Compare hits with throws. wall: { W, H } in metres (a Stand has both).
+//   detected   a hit within 0.4 m of the point of first contact, between 0.15 s before the
 //              contact (a ball is often seen on its way in) and 0.4 s after it
 //   extra      every other hit. "double": near a throw that was already counted (the same
 //              ball again, on its way out or coming up off the floor); "stray": anything else
@@ -253,7 +278,8 @@ function runThrows(stand, spec) {
 //              be detected by any software.
 // Position error is hit against point of first contact, in wall centimetres, as the game
 // would show it. Timing is the moment the hit leaves the bridge against the first contact.
-function score(throws, hits, from, to) {
+function score(throws, hits, from, to, wall) {
+  const W = wall.W, H = wall.H;
   const used = new Array(hits.length).fill(false);
   const out = { throws: throws.length, detected: 0, seen: 0, seen2: 0, detectedOfSeen: 0, double: 0, stray: 0, hits: 0,
     errCm: [], afterMs: [], bridgeMs: [], weak: 0 };
@@ -268,14 +294,13 @@ function score(throws, hits, from, to) {
     if (seen) out.seen++;
     if (seen2) out.seen2++;
   }
-  const counted = [];
   for (const t of order) {
     for (let i = 0; i < hits.length; i++) {
       const h = hits[i];
       if (used[i] || h.t < t.tContact - 0.15) continue;
       if (h.t > t.tContact + 0.4) break;
-      const d = Math.hypot(h.x * WALL_W - t.x, h.y * WALL_H - t.y);
-      if (d > 0.75) continue;
+      const d = Math.hypot(h.x * W - t.x, h.y * H - t.y);
+      if (d > 0.4) continue;
       used[i] = true;
       out.detected++;
       if (seenOf.get(t)) out.detectedOfSeen++;
@@ -283,7 +308,6 @@ function score(throws, hits, from, to) {
       out.afterMs.push((h.t - t.tContact) * 1000);
       out.bridgeMs.push(h.latencyMs);
       if (h.kind === 'weak') out.weak++;
-      counted.push(t);
       break;
     }
   }
@@ -293,7 +317,7 @@ function score(throws, hits, from, to) {
     out.hits++;
     if (used[i]) continue;
     // The same ball again? Balls fall more or less straight down from where they hit.
-    const again = order.some((t) => h.t > t.tContact - 0.15 && h.t < t.tContact + 3.5 && Math.abs(h.x * WALL_W - t.x) < 1.2 && h.y * WALL_H > t.y - 0.8);
+    const again = order.some((t) => h.t > t.tContact - 0.15 && h.t < t.tContact + 3.5 && Math.abs(h.x * W - t.x) < 0.8 && h.y * H > t.y - 0.5);
     if (again) out.double++; else out.stray++;
   }
   for (const key of ['errCm', 'afterMs', 'bridgeMs']) out[key].sort((a, b) => a - b);
@@ -328,40 +352,44 @@ function pool(list) {
   return out;
 }
 
-// The ball a technician would calibrate with: the play ball when it is at least 15 cm, a
-// 15 cm ball otherwise, and a 20 cm one when the plane is so far out that a smaller ball
-// held on the wall barely reaches it.
+// The ball a technician calibrates with: the play ball. Only when the plane is so far out
+// that a play ball held on the wall barely reaches it (less than 1.5 cm past the plane) the
+// next larger ball that does.
 function calibrationBall(diameter, offset) {
-  let d = Math.max(diameter, 0.15);
-  if (offset > d - 0.03) d = 0.20;
-  return d;
+  for (const d of BALLS) if (d >= diameter && offset <= d - 0.015 + 1e-9) return d;
+  return BALLS[BALLS.length - 1];
 }
 
-// A sensor mounted the way a real one would be: about over the centre, not quite straight,
-// possibly the other way up, with whatever beam grid it woke up with.
-function looseSensor(rnd) {
-  return { x: WALL_W / 2 + rnd.between(-0.15, 0.15), below: rnd.between(0.15, 0.20), yawDeg: rnd.between(-2.5, 2.5), mirror: rnd() < 0.5 };
+// A sensor mounted the way a real one would be: about under the centre of the picture, not
+// quite straight, possibly the other way up, with whatever beam grid it woke up with.
+function looseSensor(rnd, venue) {
+  if (venue === 'top10x4') return { x: 5 + rnd.between(-0.25, 0.25), above: rnd.between(0.18, 0.32), yawDeg: rnd.between(-2.5, 2.5), mirror: rnd() < 0.5 };
+  return { x: 2.5 + rnd.between(-0.15, 0.15), below: rnd.between(0.15, 0.20), yawDeg: rnd.between(-2.5, 2.5), mirror: rnd() < 0.5 };
 }
 
 // One cell: a fresh world, a calibration through the session, then the throws.
 //   p: { seed, diameter, offset, speed, region | boxes, throws, every, incidence, sensors,
-//        world, settings, preset, tell: false to keep the bridge's default ball and offset }
+//        world, settings, preset, venue, tell: false to keep the bridge's default ball and offset }
 function throwCell(p) {
   const rnd = makeRandom(p.seed * 7 + 3);
-  const world = Object.assign({ crowd: 10 }, p.world);
+  const venue = VENUES[p.venue || 'stage'];
+  const world = Object.assign({ world: venue.world, crowd: 10 }, p.world);
   world.plane = Object.assign({ offset: p.offset }, world.plane);
   world.scanner = Object.assign({ gridPhase: 'random' }, world.scanner);
   let sensors = p.sensors;
-  if (!sensors) sensors = [{ sensor: looseSensor(rnd) }];
+  if (!sensors) sensors = [{ sensor: looseSensor(rnd, p.venue) }];
   else if (sensors === 2) {
-    // Two units side by side on one bracket, spinning independently.
-    const a = looseSensor(rnd);
+    // Two units side by side on one bracket, spinning independently. The second turns 0.3 %
+    // faster, so the two rotors drift through every phase relation once in 11 seconds and a
+    // cell averages over all of them: whether the second unit looks half a revolution after
+    // the first (best) or at the same moment (no gain) is a matter of chance on site.
+    const a = looseSensor(rnd, p.venue);
     sensors = [{ sensor: Object.assign({}, a, { x: a.x - 0.15 }) },
-      { sensor: Object.assign({}, a, { x: a.x + 0.15, yawDeg: a.yawDeg + rnd.between(-1, 1) }), scanner: { startTurn: rnd() } }];
+      { sensor: Object.assign({}, a, { x: a.x + 0.15, yawDeg: a.yawDeg + rnd.between(-1, 1) }), scanner: { startTurn: rnd(), revHz: 30.985 * 1.003 } }];
   }
   const calBall = calibrationBall(p.diameter, p.offset);
   // What the technician enters: the ball in play and the plane offset measured on site.
-  const settings = Object.assign(p.tell === false ? {} : { ballDiameter: p.diameter, planeOffset: p.offset },
+  const settings = Object.assign({}, venue.settings, p.tell === false ? {} : { ballDiameter: p.diameter, planeOffset: p.offset },
     { probeDiameter: calBall }, p.settings);
   const stand = new Stand({ seed: p.seed, world, sensors, settings });
   try {
@@ -371,8 +399,8 @@ function throwCell(p) {
     const from = stand.time;
     const boxes = p.boxes || REGIONS[p.region || 'wall'].boxes;
     const throws = runThrows(stand, { count: p.throws, every: p.every, boxes, speed: p.speed, diameter: p.diameter, incidence: p.incidence });
-    const s = score(throws, stand.hits, from, stand.time);
-    s.calibration = { wall: cal.wall, level: cal.level, seconds: round(cal.seconds, 1), retries: cal.retries };
+    const s = score(throws, stand.hits, from, stand.time, stand);
+    s.calibration = { wall: cal.wall, level: cal.level, seconds: round(cal.seconds, 1), retries: cal.retries, ball: calBall };
     s.gameHits = stand.gameHits.length;
     s.counters = Object.assign({}, stand.bridge.merger.counters);
     s.disturbed = [...stand.bridge.sensors.values()].reduce((n, x) => n + x.det.disturbed, 0);
@@ -383,13 +411,14 @@ function throwCell(p) {
 }
 
 // Calibration only: how good is the map the session produces, over the whole wall?
-//   p: { seed, preset, probe, diameter, holder, offset, aimSd, pitchDeg }
+//   p: { seed, preset, probe, diameter, holder, offset, aimSd, pitchDeg, venue, world }
 function calibrationCell(p) {
   const rnd = makeRandom(p.seed * 7 + 3);
-  const world = { crowd: 10, plane: { offset: p.offset === undefined ? 0.10 : p.offset, pitchDeg: p.pitchDeg || 0 }, scanner: { gridPhase: 'random' } };
-  const settings = { probe: p.probe === 'hand' || p.probe === 'fist' ? 'hand' : 'ball' };
+  const venue = VENUES[p.venue || 'stage'];
+  const world = Object.assign({ world: venue.world, crowd: 10, plane: { offset: p.offset === undefined ? 0.10 : p.offset, pitchDeg: p.pitchDeg || 0 }, scanner: { gridPhase: 'random' } }, p.world);
+  const settings = Object.assign({}, venue.settings, { probe: p.probe === 'hand' || p.probe === 'fist' ? 'hand' : 'ball' });
   if (p.probe !== 'hand' && p.probe !== 'fist') settings.probeDiameter = p.diameter || 0.15;
-  const stand = new Stand({ seed: p.seed, world, sensors: [{ sensor: looseSensor(rnd) }], settings });
+  const stand = new Stand({ seed: p.seed, world, sensors: [{ sensor: looseSensor(rnd, p.venue) }], settings });
   try {
     const cal = stand.calibrate({ preset: p.preset, probe: p.probe, diameter: p.diameter || 0.15, holder: p.holder, aimSd: p.aimSd, force: true });
     return { ok: cal.ok, error: cal.error || null, hint: cal.hint || null, level: cal.level || null, seconds: round(cal.seconds, 1), retries: cal.retries || 0,
@@ -400,53 +429,65 @@ function calibrationCell(p) {
   }
 }
 
-// Empty-scene runs: nobody throws at the wall, so every hit is a false one.
-//   p: { seed, scene, hours, diameter, offset, world }
+// Empty-scene runs: nobody throws at the picture, so every hit is a false one.
+//   p: { seed, scene, hours, diameter, offset, world, shakeX, settings }
 // Scenes:
 //   crowd     people walk through the plane beyond both wall edges, 30 a minute
 //   spikes    the same, plus two stray single short readings per second (insects, cross-talk)
-//   shake     balls thrown hard at the structure just outside the wall's right edge every two
-//             seconds: the sensor shakes, nothing lands on the wall. shakeX multiplies the
-//             simulator's shake amplitude.
-//   rest      balls come to lie at the foot of the wall, one a minute, each for three minutes
+//   strip     hard throws at the black strip under the picture, around the sensor and on it,
+//             every two seconds: the sensor is shaken hard and the ball is in the plane, but
+//             it lands 12 cm or more below the picture. shakeX multiplies the simulator's
+//             shake amplitude.
+//   sides     hard throws at the loudspeakers beside the picture, every two seconds
+//   rest      balls lie on the stage floor against the wall, a new one every minute, each for
+//             three minutes
 //   arm       someone reaches into the plane every ten seconds: a fist, a flat hand or a ball
 //             in the hand, on the wall for two seconds. One hit per reach is expected (a
 //             hand arriving looks like a ball); more than one would be a fault.
 //   staff     a person walks along the wall inside the scan plane, once every 20 seconds
 function quietCell(p) {
   const rnd = makeRandom(p.seed * 13 + 1);
-  const D = p.diameter || 0.15, offset = p.offset === undefined ? 0.10 : p.offset;
+  const D = p.diameter || 0.15, offset = p.offset === undefined ? ruleOffset(D) : p.offset;
   const world = Object.assign({ crowd: 30, plane: { offset }, scanner: { gridPhase: 'random' } }, p.world);
   if (p.scene === 'spikes') world.noise = { spikes: 2 };
-  if (p.scene === 'shake' && p.shakeX) world.shake = { yawDeg: 0.05 * p.shakeX, tiltDeg: 0.02 * p.shakeX };
+  if (p.shakeX) world.shake = { yawDeg: 0.05 * p.shakeX, tiltDeg: 0.02 * p.shakeX };
   const stand = new Stand({ seed: p.seed, world, sensors: [{ sensor: looseSensor(rnd) }],
     settings: Object.assign({ ballDiameter: D, planeOffset: offset, probeDiameter: calibrationBall(D, offset) }, p.settings) });
   try {
     const cal = stand.calibrate({ diameter: calibrationBall(D, offset) });
     if (!cal.ok) return { failed: 'calibration: ' + cal.error };
     stand.wait(2);
+    const W = stand.W, H = stand.H, sx = stand.sim.describe().sensor.x;
     const from = stand.time, end = from + p.hours * 3600;
     let events = 0;
     const floorY = stand.sim.floorY;
-    const step = { shake: 2, rest: 60, arm: 10, staff: 20 }[p.scene];
+    const step = { strip: 2, sides: 2, rest: 60, arm: 10, staff: 20 }[p.scene];
     if (!step) stand.run(end);
     else {
       for (let t = from + 1; t < end; t += step) {
         stand.run(t);
         events++;
-        if (p.scene === 'shake') {
-          stand.each((sim) => sim.throwBall({ x: WALL_W + rnd.between(0.3, 1.0), y: rnd.between(0.3, 3.7), at: t + 0.5, speed: 20, diameter: 0.20,
+        if (p.scene === 'strip') {
+          // Every fourth ball goes straight at the sensor.
+          const x = events % 4 === 0 ? sx + rnd.between(-0.05, 0.05) : sx + rnd.between(-1.2, 1.2);
+          stand.each((sim) => sim.throwBall({ x, y: H + rnd.between(0.12 + D / 2, 0.36), at: t + 0.5, speed: rnd.between(12, 20), diameter: D,
             angleH: rnd.between(-20, 20), angleV: rnd.between(-20, 20) }));
+          if (events % 30 === 0) stand.collect();
+        } else if (p.scene === 'sides') {
+          const left = events % 2 === 0;
+          stand.each((sim) => sim.throwBall({ x: left ? -rnd.between(0.12 + D / 2, 0.7) : W + rnd.between(0.12 + D / 2, 0.7), y: rnd.between(0.1, H - 0.1), at: t + 0.5,
+            speed: rnd.between(12, 20), diameter: D, angleH: rnd.between(-20, 20), angleV: rnd.between(-20, 20) }));
+          if (events % 30 === 0) stand.collect();
         } else if (p.scene === 'rest') {
-          const x = rnd.between(0.3, WALL_W - 0.3);
+          const x = rnd.between(0.2, W - 0.2);
           stand.each((sim) => sim.restBall({ x, y: floorY - D / 2, z: rnd.between(D / 2, D / 2 + 0.06), diameter: D, at: t, seconds: 180 }));
         } else if (p.scene === 'arm') {
           const probe = ['fist', 'hand', 'ball'][events % 3];
-          const u = rnd.between(0.05, 0.95), v = rnd.between(0.45, 0.9);
+          const u = rnd.between(0.05, 0.95), v = rnd.between(0.15, 0.9);
           stand.each((sim) => sim.hold({ u, v, probe, diameter: D, at: t, seconds: 2, from: events % 2 ? 'below' : 'above', aimSd: 0 }));
         } else if (p.scene === 'staff') {
           const leftToRight = events % 2 === 1;
-          stand.each((sim) => sim.walker({ x: leftToRight ? -1.5 : WALL_W + 1.5, z: offset + rnd.between(-0.05, 0.15), vx: leftToRight ? 1.3 : -1.3, vz: 0, at: t, seconds: 10 }));
+          stand.each((sim) => sim.walker({ x: leftToRight ? -0.8 : W + 0.8, z: offset + rnd.between(-0.05, 0.15), vx: leftToRight ? 1.3 : -1.3, vz: 0, at: t, seconds: (W + 1.6) / 1.3 }));
         }
       }
       stand.run(end);
@@ -456,7 +497,7 @@ function quietCell(p) {
     return { scene: p.scene, hours: p.hours, hits: hits.length, perHour: round(hits.length / p.hours, 2), events,
       weak: hits.filter((h) => h.kind === 'weak').length,
       disturbed: st.sensors[0].disturbedScans, counters: st.counters,
-      where: hits.slice(0, 12).map((h) => ({ x: h.x, y: h.y, points: h.points, widthM: h.widthM, kind: h.kind })) };
+      where: hits.slice(0, 12).map((h) => ({ t: round(h.t - from, 2), x: h.x, y: h.y, points: h.points, widthM: h.widthM, rangeM: h.rangeM, kind: h.kind })) };
   } finally {
     stand.close();
   }
@@ -533,76 +574,103 @@ function parseArgs(argv) {
   return a;
 }
 
-const cm = (m) => (m * 100) + ' cm';
+const cm = (m) => (Math.round(m * 1000) / 10) + ' cm';
+const MIXES = [['children', [5, 12]], ['all', [5, 20]]];
+// The fine offset sweep: plane at the ball diameter minus this many centimetres, for gentle
+// and for hard throws.
+const SHORT = [6, 5, 4, 3, 2, 1, 0, -1];
+const BANDS = [['gentle', [5, 12]], ['hard', [12, 20]]];
 
 function plan(a) {
   const jobs = [];
   const want = (part) => !a.only || a.only.includes(part);
-  let n = 0;
-  const add = (part, key, kind, p) => { jobs.push({ part, key, kind, p: Object.assign({ seed: a.seed * 1000 + (++n) }, p) }); };
+  // A cell's seed depends on its part and its place in it, so --only repeats the same cells.
+  const parts = ['calibration', 'table', 'wall', 'sensors', 'variants', 'false', 'offsets'];
+  const count = {};
+  const add = (part, key, kind, p) => {
+    count[part] = (count[part] || 0) + 1;
+    jobs.push({ part, key, kind, p: Object.assign({ seed: a.seed * 100000 + parts.indexOf(part) * 10000 + count[part] }, p) });
+  };
 
   if (want('calibration')) {
     const runs = a.quick ? 4 : 20;
     const cases = [
       ['reach', '15 cm ball on the palm', { preset: 'reach', probe: 'ball' }],
       ['full', '15 cm ball on the palm', { preset: 'full', probe: 'ball' }],
-      ['reach', '15 cm ball on a stick', { preset: 'reach', probe: 'ball', holder: 'stick' }],
-      ['reach', '10 cm tube held end-on', { preset: 'reach', probe: 'cylinder', diameter: 0.10 }],
+      ['full', '15 cm ball on a stick', { preset: 'full', probe: 'ball', holder: 'stick' }],
+      ['reach', '10 cm ball, plane at 8 cm', { preset: 'reach', probe: 'ball', diameter: 0.10, offset: 0.08 }],
+      ['reach', '7 cm ball, plane at 5.5 cm', { preset: 'reach', probe: 'ball', diameter: 0.07, offset: 0.055 }],
       ['reach', '15 cm ball, careless aim (4 cm)', { preset: 'reach', probe: 'ball', aimSd: 0.04 }],
-      ['reach', '15 cm ball, plane tilted 0.3 deg', { preset: 'reach', probe: 'ball', pitchDeg: 0.3 }],
+      ['reach', '15 cm ball, plane tilted 0.5 deg', { preset: 'reach', probe: 'ball', pitchDeg: 0.5 }],
+      ['reach', '15 cm ball, canopy returns nothing', { preset: 'reach', probe: 'ball', world: { venue: { canopy: 0 } } }],
       ['reach', 'fist', { preset: 'reach', probe: 'fist' }],
       ['reach', 'flat hand', { preset: 'reach', probe: 'hand' }],
     ];
     for (const [preset, label, p] of cases) for (let i = 0; i < runs; i++) add('calibration', preset + ' | ' + label, 'calibration', p);
   }
   if (want('table')) {
-    for (const diameter of DIAMETERS) for (const offset of OFFSETS) for (const region of ['near', 'centre', 'corners']) for (const speed of SPEEDS) {
+    for (const diameter of DIAMETERS) for (const offset of OFFSETS) for (const region of TABLE_REGIONS) for (const speed of SPEEDS) {
       add('table', [diameter, offset, region, speed].join('|'), 'throws', { diameter, offset, region, speed, throws: a.throws });
     }
   }
+  if (want('offsets')) {
+    // Where exactly is the best plane offset? One centimetre at a time around the ball's size.
+    for (const diameter of DIAMETERS) for (const short of SHORT) for (const [name, speed] of BANDS) {
+      add('offsets', [diameter, short, name].join('|'), 'throws', { diameter, offset: Math.round((diameter - short / 100) * 1000) / 1000, region: 'wall', speed, throws: a.throws });
+    }
+  }
   if (want('wall')) {
-    // The whole wall, bottom strip included, with a mix of speeds.
-    for (const diameter of DIAMETERS) for (const offset of OFFSETS) for (const [name, speed] of [['children', [5, 12]], ['all', [4, 25]]]) {
+    // The whole wall with a mix of speeds.
+    for (const diameter of DIAMETERS) for (const offset of OFFSETS) for (const [name, speed] of MIXES) {
       add('wall', [diameter, offset, name].join('|'), 'throws', { diameter, offset, region: 'wall', speed, throws: a.throws });
     }
   }
   if (want('sensors')) {
-    for (const [diameter, offset] of [[0.15, 0.10], [0.15, 0.06], [0.10, 0.065], [0.20, 0.13]]) for (const count of [1, 2]) for (const [name, speed] of [['children', [5, 12]], ['all', [4, 25]]]) {
-      add('sensors', [diameter, offset, count, name].join('|'), 'throws', { diameter, offset, region: 'wall', speed, throws: a.throws, sensors: count === 2 ? 2 : undefined });
+    for (const diameter of DIAMETERS) for (const count of [1, 2]) for (const [name, speed] of MIXES) {
+      add('sensors', [diameter, ruleOffset(diameter), count, name].join('|'), 'throws',
+        { diameter, offset: ruleOffset(diameter), region: 'wall', speed, throws: a.throws, sensors: count === 2 ? 2 : undefined });
     }
   }
   if (want('variants')) {
-    const base = { diameter: 0.15, offset: 0.10, region: 'wall', throws: a.throws };
+    const base = { diameter: 0.12, offset: 0.095, region: 'wall', throws: a.throws };
     const variants = [
-      ['reference: 15 cm ball, plane at 10 cm', {}],
+      ['reference: 12 cm ball, plane at 9.5 cm', {}],
       ['thin beam (simulator "ideal")', { world: { beam: 'ideal' } }],
       ['edge returns lost (simulator "pessimistic")', { world: { beam: 'pessimistic' } }],
-      ['plane leaning 0.3 deg away from the wall (12 cm at the bottom)', { world: { plane: { offset: 0.10, pitchDeg: 0.3 } } }],
-      ['plane leaning 0.3 deg towards the wall (8 cm at the bottom)', { world: { plane: { offset: 0.10, pitchDeg: -0.3 } } }],
+      ['plane leaning 0.5 deg towards the wall at the top (7.6 cm there)', { world: { plane: { offset: 0.095, pitchDeg: 0.5 } } }],
+      ['plane leaning 0.5 deg away from the wall at the top (11.4 cm there)', { world: { plane: { offset: 0.095, pitchDeg: -0.5 } } }],
+      ['canopy returns nothing', { world: { venue: { canopy: 0 } } }],
+      ['canopy barely returns (reflectivity 2 %)', { world: { venue: { canopy: 0.02 } } }],
+      ['no loudspeakers at the edges', { world: { venue: { speakers: false } } }],
       ['sensor set to 0.24 deg steps', { world: { scanner: { pointsPerRev: 1500, gridPhase: 'random' } } }],
       ['three balls a second', { every: 0.33 }],
       ['calibrated on the full-wall targets', { preset: 'full' }],
       ['detection once per revolution (fastPath off)', { settings: { fastPath: false } }],
-      ['settings left at their defaults while a 20 cm ball is in play', { diameter: 0.20, tell: false }],
-      ['plane really at 6 cm, settings say 10 cm', { offset: 0.06, settings: { planeOffset: 0.10 } }],
+      ['settings left at their defaults (15 cm ball, 10 cm offset)', { tell: false }],
+      ['plane really at 6.5 cm, settings say 9.5 cm', { offset: 0.065, settings: { planeOffset: 0.095 } }],
       ['sensor shake five times the simulator default', { world: { shake: { yawDeg: 0.25, tiltDeg: 0.10 } } }],
+      ['throws at 40 to 60 degrees off the normal', { incidence: [40, 60] }],
+      ['the first assumed wall: 10 m x 4 m, sensor above the top edge', { venue: 'top10x4' }],
     ];
-    for (const [label, extra] of variants) for (const [name, speed] of [['children', [5, 12]], ['all', [4, 25]]]) {
+    for (const [label, extra] of variants) for (const [name, speed] of MIXES) {
       add('variants', label + '|' + name, 'throws', Object.assign({}, base, extra, { speed }));
     }
   }
   if (want('false')) {
     const scenes = [
-      ['crowd', 'People walking past both wall edges, 30 a minute', {}],
+      ['crowd', 'People walking past the wall edges, 30 a minute', {}],
       ['spikes', 'The same, plus 2 stray single readings a second', {}],
-      ['shake', 'Hard throws at the structure beside the wall every 2 s (sensor shake)', {}],
-      ['shake', 'The same with five times the shake', { shakeX: 5 }],
-      ['rest', 'Balls coming to rest at the foot of the wall, one a minute', {}],
-      ['rest', 'The same on a wall that reaches the floor', { world: { wall: { bottomAboveFloor: 0 } } }],
+      ['strip', 'Hard throws at the strip under the picture every 2 s, one in four straight at the sensor', {}],
+      ['strip', 'The same with five times the shake', { shakeX: 5 }],
+      ['sides', 'Hard throws at the loudspeakers beside the picture every 2 s', {}],
+      ['rest', 'Balls lying on the stage floor against the wall, a new one every minute', {}],
       ['arm', 'An arm reaching in every 10 s (fist, flat hand, ball in hand)', {}],
       ['staff', 'A person walking along the wall inside the plane every 20 s', {}],
+      ['crowd', '7 cm ball settings: people walking past the wall edges', { diameter: 0.07 }],
+      ['spikes', '7 cm ball settings: plus 2 stray single readings a second', { diameter: 0.07 }],
+      ['strip', '7 cm ball settings: hard throws at the strip under the picture', { diameter: 0.07 }],
     ];
-    for (const [scene, label, extra] of scenes) add('false', label, 'quiet', Object.assign({ scene, hours: a.hours }, extra));
+    for (const [scene, label, extra] of scenes) add('false', label, 'quiet', Object.assign({ scene, hours: a.hours, diameter: 0.12 }, extra));
   }
   return jobs;
 }
@@ -619,7 +687,7 @@ function report(a, jobs, results, seconds) {
   const out = [];
   const failures = [];
   for (let i = 0; i < jobs.length; i++) if (!results[i] || results[i].failed) failures.push(jobs[i].part + ' ' + jobs[i].key + ': ' + (results[i] ? results[i].failed : 'no result'));
-  const cell = (s) => (s ? show(s.detectedPct) + ' (' + show(s.extraPct) + ')' : 'failed');
+  const cell = (s) => (s ? show(s.detectedPct) + ' (' + show(s.extraPct) + ')' : 'n/a');
 
   out.push('Generated by `node tools/detection-study.js' + (a.quick ? ' --quick' : '') + (a.throws !== 500 && !a.quick ? ' --throws ' + a.throws : '') +
     (a.hours !== 1 && !a.quick ? ' --hours ' + a.hours : '') + (a.seed !== 1 ? ' --seed ' + a.seed : '') + (a.only ? ' --only ' + a.only.join(',') : '') +
@@ -630,7 +698,7 @@ function report(a, jobs, results, seconds) {
   if (part.length) {
     out.push('### Calibration through the session');
     out.push('');
-    out.push('A simulated technician presses the probe on each of the eight targets (aim error 1.5 cm per axis unless stated, hand tremor 3 mm, a different sensor position, rotation and mirroring every run). "Error on the wall" is the distance between where the accepted calibration puts a wall point and where it is, over a grid covering the whole wall.');
+    out.push('A simulated technician presses the probe on each of the eight targets (aim error 1.5 cm per axis unless stated, hand tremor 3 mm, a different sensor position, rotation and mirroring every run; plane at 10 cm unless stated). "Error on the wall" is the distance between where the accepted calibration puts a wall point and where it is, over a grid covering the whole wall.');
     out.push('');
     const groups = new Map();
     for (const x of part) { if (!groups.has(x.job.key)) groups.set(x.job.key, []); groups.get(x.job.key).push(x.r); }
@@ -654,13 +722,13 @@ function report(a, jobs, results, seconds) {
     const get = new Map(part.map((x) => [x.job.key, x.r && !x.r.failed ? x.r : null]));
     out.push('### Detection by ball, plane offset, wall region and speed');
     out.push('');
-    out.push('Each cell: ' + a.throws + ' throws at one speed, 0 to 40 degrees off the wall\'s normal, restitution 0.3 to 0.7, 4 to 15 ms on the wall, one throw a second. Cells read **detected % (extra hits per 100 throws)**. With ' + a.throws + ' throws a cell is good to about +-' + round(196 * Math.sqrt(0.9 * 0.1 / a.throws), 0) + ' points at 90 %. The bridge was told the ball diameter and the plane offset of each row. "Seen by the beam" is the share of balls from which at least one laser point came back at all: the ceiling for any software. Position error and timing are pooled over the four speeds.');
+    out.push('Each cell: ' + a.throws + ' throws at one speed, 0 to 40 degrees off the wall\'s normal, restitution 0.3 to 0.7, 4 to 15 ms on the wall, two throws a second. Cells read **detected % (extra hits per 100 throws)**. With ' + a.throws + ' throws a cell is good to about +-' + round(196 * Math.sqrt(0.9 * 0.1 / a.throws), 0) + ' points at 90 %. The bridge was told the ball diameter and the plane offset of each row, and was calibrated with the play ball (with the next larger ball in the rows where a play ball held on the wall does not reach the plane). "Seen by the beam" is the share of balls from which at least one laser point came back at all: the ceiling for any software. Position error and timing are pooled over the four speeds.');
     out.push('');
     for (const diameter of DIAMETERS) {
       out.push('**' + cm(diameter) + ' ball**');
       out.push('');
       const rows = [];
-      for (const offset of OFFSETS) for (const region of ['near', 'centre', 'corners']) {
+      for (const offset of OFFSETS) for (const region of TABLE_REGIONS) {
         const cells = SPEEDS.map((speed) => get.get([diameter, offset, region, speed].join('|')));
         const good = cells.filter(Boolean);
         const all = good.length ? summary(pool(good)) : null;
@@ -670,21 +738,68 @@ function report(a, jobs, results, seconds) {
       out.push(table(['Plane offset', 'Region'].concat(SPEEDS.map((s) => s + ' m/s'), ['Seen by the beam %', 'Detected of those seen %', 'Position error cm, median / 95th', 'Hit after first contact ms, median / 95th']), rows));
       out.push('');
     }
+
+    // The same numbers folded up: per ball and offset, all four regions together.
+    out.push('### The main table folded up: ball against plane offset');
+    out.push('');
+    out.push('All four regions together (' + (4 * a.throws) + ' throws per speed, ' + (16 * a.throws) + ' per cell of the "all speeds" column). Cells read **detected % (extra hits per 100 throws)**. The offset in bold is 0.78 ball diameters, the rule of thumb this study arrives at.');
+    out.push('');
+    const rows = [];
+    for (const diameter of DIAMETERS) for (const offset of OFFSETS) {
+      const perSpeed = SPEEDS.map((speed) => TABLE_REGIONS.map((region) => get.get([diameter, offset, region, speed].join('|'))).filter(Boolean));
+      const all = [].concat(...perSpeed);
+      const s = all.length ? summary(pool(all)) : null;
+      const mark = Math.abs(offset - ruleOffset(diameter)) < 0.0026 ? '**' : '';
+      rows.push([cm(diameter), mark + cm(offset) + mark].concat(perSpeed.map((list) => cell(list.length ? summary(pool(list)) : null)),
+        s ? [mark + cell(s) + mark, show(s.seenPct), show(s.errP50) + ' / ' + show(s.errP95)] : ['n/a', '-', '-']));
+    }
+    out.push(table(['Ball', 'Plane offset'].concat(SPEEDS.map((s) => s + ' m/s'), ['All speeds', 'Seen by the beam %', 'Position error cm, median / 95th']), rows));
+    out.push('');
+  }
+
+  part = by('offsets');
+  if (part.length) {
+    const get = new Map(part.map((x) => [x.job.key, x.r && !x.r.failed ? summary(x.r) : null]));
+    out.push('### The plane offset, one centimetre at a time');
+    out.push('');
+    out.push('Whole wall, ' + a.throws + ' throws per cell. Columns: how far the plane is from the wall, given as the ball diameter minus so many centimetres ("D - 3": a 12 cm ball with the plane at 9 cm). Cells read **detected %** for throws at 5 to 12 m/s **/** at 12 to 20 m/s. The best cells of a row are within about 2 points of each other, which is what ' + a.throws + ' throws can tell apart.');
+    out.push('');
+    const rows = DIAMETERS.map((diameter) => [cm(diameter)].concat(SHORT.map((short) => {
+      const g = get.get([diameter, short, 'gentle'].join('|')), h = get.get([diameter, short, 'hard'].join('|'));
+      return (g ? show(g.detectedPct) : 'n/a') + ' / ' + (h ? show(h.detectedPct) : 'n/a');
+    })));
+    out.push(table(['Ball'].concat(SHORT.map((k) => (k > 0 ? 'D - ' + k : k === 0 ? 'D' : 'D + ' + (-k)))), rows));
+    out.push('');
+    out.push('As a share of the ball diameter the best offsets are ' + DIAMETERS.map((d) => {
+      let best = -1, at = [];
+      for (const short of SHORT) {
+        const g = get.get([d, short, 'gentle'].join('|')), h = get.get([d, short, 'hard'].join('|'));
+        if (!g || !h) continue;
+        const v = g.detectedPct + h.detectedPct;
+        if (v > best) { best = v; }
+      }
+      for (const short of SHORT) {
+        const g = get.get([d, short, 'gentle'].join('|')), h = get.get([d, short, 'hard'].join('|'));
+        if (g && h && g.detectedPct + h.detectedPct >= best - 3) at.push(round((d - short / 100) / d, 2));
+      }
+      return cm(d) + ': ' + (at.length ? Math.min(...at) + ' to ' + Math.max(...at) : '-');
+    }).join('; ') + ' (cells within 3 points of the row\'s best sum).');
+    out.push('');
   }
 
   const mixRows = (list, label) => list.map((x) => {
     const s = x.r && !x.r.failed ? summary(x.r) : null;
     return label(x).concat(s ? [show(s.detectedPct), show(s.seenPct), show(s.ofSeenPct), show(s.extraPct) + ' (' + s.double + ' + ' + s.stray + ')', show(s.errP50) + ' / ' + show(s.errP95) + ' / ' + show(s.errMax),
-      show(s.afterP5) + ' / ' + show(s.afterP50) + ' / ' + show(s.afterP95), show(s.bridgeP50) + ' / ' + show(s.bridgeP95)] : ['failed: ' + (x.r ? x.r.failed : ''), '', '', '', '', '', '']);
+      show(s.afterP5) + ' / ' + show(s.afterP50) + ' / ' + show(s.afterP95), show(s.bridgeP50) + ' / ' + show(s.bridgeP95)] : ['n/a', '', '', '', '', '', '']);
   });
   const mixHead = ['Detected %', 'Seen by the beam %', 'Detected of those seen %', 'Extra hits per 100 throws (same ball again + stray)', 'Position error cm, median / 95th / worst', 'Hit after first contact ms, 5th / median / 95th', 'Bridge delay ms, median / 95th'];
-  const speedName = (n) => (n === 'children' ? '5 to 12 m/s' : '4 to 25 m/s');
+  const speedName = (n) => (n === 'children' ? '5 to 12 m/s' : '5 to 20 m/s');
 
   part = by('wall');
   if (part.length) {
     out.push('### Whole wall, mixed speeds');
     out.push('');
-    out.push(a.throws + ' throws per row, anywhere on the wall (2 % in from the edges), so throws into the bottom ignore strip (ball diameter + 5 cm) are included and count as missed. "Bridge delay" is the time from the laser shot that first touched the ball to the hit leaving the bridge, on the virtual clock: it leaves out the network, the browser and the LED processor.');
+    out.push(a.throws + ' throws per row, anywhere on the wall (2 % in from the edges), speeds drawn evenly from the range. "Bridge delay" is the time from the laser shot that first touched the ball to the hit leaving the bridge, on the virtual clock: it leaves out the network, the browser and the LED processor.');
     out.push('');
     out.push(table(['Ball', 'Plane offset', 'Speeds'].concat(mixHead), mixRows(part, (x) => { const k = x.job.key.split('|'); return [cm(Number(k[0])), cm(Number(k[1])), speedName(k[2])]; })));
     out.push('');
@@ -694,7 +809,7 @@ function report(a, jobs, results, seconds) {
   if (part.length) {
     out.push('### One sensor or two');
     out.push('');
-    out.push('The second unit sits 30 cm beside the first, at the same plane offset, spinning with its own phase; both were calibrated together in one session and their sightings merged by the bridge. Whole wall, ' + a.throws + ' throws per row. Cross-talk between two real units sharing a plane is not simulated.');
+    out.push('The second unit sits 30 cm beside the first under the bottom edge, at the same plane offset, turning 0.3 % faster so that the rows average over every phase relation between the two rotors; both were calibrated together in one session and their sightings merged by the bridge. Whole wall, ' + a.throws + ' throws per row, each ball with the plane at 0.78 of its diameter. Cross-talk between two real units sharing a plane is not simulated.');
     out.push('');
     out.push(table(['Ball', 'Plane offset', 'Sensors', 'Speeds'].concat(mixHead), mixRows(part, (x) => { const k = x.job.key.split('|'); return [cm(Number(k[0])), cm(Number(k[1])), k[2], speedName(k[3])]; })));
     out.push('');
@@ -704,7 +819,7 @@ function report(a, jobs, results, seconds) {
   if (part.length) {
     out.push('### What the result depends on');
     out.push('');
-    out.push('Reference: 15 cm ball, plane at 10 cm, one sensor, whole wall, ' + a.throws + ' throws per row. One thing changed per row.');
+    out.push('Reference: 12 cm ball, plane at 9.5 cm, one sensor, whole wall, ' + a.throws + ' throws per row. One thing changed per row.');
     out.push('');
     out.push(table(['Variant', 'Speeds'].concat(mixHead), mixRows(part, (x) => { const k = x.job.key.split('|'); return [k[0], speedName(k[1])]; })));
     out.push('');
@@ -712,9 +827,9 @@ function report(a, jobs, results, seconds) {
 
   part = by('false');
   if (part.length) {
-    out.push('### Hits when nobody throws at the wall');
+    out.push('### Hits when nobody throws at the picture');
     out.push('');
-    out.push('15 cm ball settings, plane at 10 cm, one sensor, ' + (a.hours >= 1 ? a.hours + ' h' : Math.round(a.hours * 60) + ' min') + ' of virtual time per row (about ' + Math.round(a.hours * 3600 * 31) + ' scans). People walk past the wall edges in every row.');
+    out.push('12 cm ball settings with the plane at 9.5 cm unless the row says otherwise (7 cm ball: plane at 5.5 cm), one sensor, ' + (a.hours >= 1 ? a.hours + ' h' : Math.round(a.hours * 60) + ' min') + ' of virtual time per row (about ' + Math.round(a.hours * 3600 * 31) + ' scans). People walk past the wall edges in every row.');
     out.push('');
     const rows = part.map((x) => {
       const r = x.r;
@@ -728,6 +843,8 @@ function report(a, jobs, results, seconds) {
   if (failures.length) {
     out.push('### Cells that did not run');
     out.push('');
+    out.push('A cell does not run when the calibration session cannot be completed, which is what happens when the ball in that row does not reach the scan plane.');
+    out.push('');
     for (const f of failures) out.push('- ' + f);
     out.push('');
   }
@@ -736,12 +853,12 @@ function report(a, jobs, results, seconds) {
 
 async function main() {
   const a = parseArgs(process.argv.slice(2));
-  if (a.help) { console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 28).map((l) => l.replace(/^\/\/ ?/, '')).join('\n')); return; }
+  if (a.help) { console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 32).map((l) => l.replace(/^\/\/ ?/, '')).join('\n')); return; }
   const jobs = plan(a);
   const started = Date.now();
   let last = 0;
   const results = await runJobs(jobs, a.jobs, (done, total, job, r) => {
-    if (r && r.failed) process.stderr.write('\n' + job.part + ' ' + job.key + ' failed: ' + r.failed + '\n');
+    if (r && r.failed && !/^calibration/.test(r.failed)) process.stderr.write('\n' + job.part + ' ' + job.key + ' failed: ' + r.failed + '\n');
     if (Date.now() - last > 2000 || done === total) { last = Date.now(); process.stderr.write('\r' + done + ' / ' + total + ' cells, ' + Math.round((Date.now() - started) / 1000) + ' s '); }
   });
   process.stderr.write('\n');
@@ -765,5 +882,5 @@ if (require.main === module) {
   else main().catch((e) => { console.error(e.message); process.exit(1); });
 }
 
-module.exports = { Stand, runThrows, score, summary, pool, wallError, throwCell, calibrationCell, quietCell, calibrationBall, looseSensor,
-  runJobs, plan, report, parseArgs, REGIONS, DIAMETERS, SPEEDS, OFFSETS, WALL_W, WALL_H };
+module.exports = { Stand, runThrows, score, summary, pool, wallError, throwCell, calibrationCell, quietCell, calibrationBall, looseSensor, ruleOffset,
+  runJobs, plan, report, parseArgs, REGIONS, TABLE_REGIONS, DIAMETERS, SPEEDS, OFFSETS, VENUES };

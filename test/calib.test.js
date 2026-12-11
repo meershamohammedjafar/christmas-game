@@ -17,18 +17,26 @@ function random(seed) {
   return next;
 }
 
-// A sensor above the top edge of a 10 m x 4 m wall shown at 200 px per metre.
-// Returns the true map and a function that says where the sensor sees a stage point.
+// The venue: a 5 m x 2 m wall shown at 400 px per metre, the sensor 0.18 m under the bottom
+// edge at the centre, its front pointing up the wall. Wall metres: X from the left edge, Y
+// down from the top edge, so the sensor is at Y = 2.18.
+// Returns a function that says where the sensor sees a stage point.
 // stretchV: the display shows the stage taller (or shorter) than square pixels would.
 // tilt: scan plane tilted about the wall's horizontal axis, degrees.
+// top: the first assumed wall instead (10 m x 4 m at 200 px per metre, sensor above the top
+// edge looking down).
 function rig(options) {
-  const o = Object.assign({ yaw: 0, mirror: false, sensorX: 5, sensorY: -0.25, stretchV: 1, tilt: 0 }, options);
-  const c = Math.cos(o.yaw * DEG), s = Math.sin(o.yaw * DEG), m = o.mirror ? -1 : 1;
+  const top = !!(options && options.top);
+  const o = Object.assign({ yaw: 0, mirror: false, sensorX: top ? 5 : 2.5, sensorY: top ? -0.25 : 2.18, stretchV: 1, tilt: 0 }, options);
+  const px = top ? 200 : 400;
+  const turn = (o.yaw + (top ? 0 : 180)) * DEG;        // looking up is half a turn from looking down
+  const c = Math.cos(turn), s = Math.sin(turn), m = o.mirror ? -1 : 1;
   const k = Math.cos(o.tilt * DEG);     // a tilted plane sees wall heights stretched by 1/cos
   return {
+    px,
     // stage px -> sensor metres
     see(u, v) {
-      const X = u / 200, Y = v / 200 / o.stretchV;
+      const X = u / px, Y = v / px / o.stretchV;
       const dx = (X - o.sensorX) * m, dy = (Y - o.sensorY) / k;
       return { x: c * dx - s * dy, y: s * dx + c * dy };
     },
@@ -48,7 +56,7 @@ function cornerError(r, matrix) {
   for (const [u, v] of [[0, 0], [2000, 0], [0, 800], [2000, 800]]) {
     const p = r.see(u, v);
     const q = calib.apply(matrix, p.x, p.y);
-    worst = Math.max(worst, Math.hypot(q.u - u, q.v - v) / 2);
+    worst = Math.max(worst, Math.hypot(q.u - u, q.v - v) / r.px * 100);
   }
   return worst;
 }
@@ -69,31 +77,43 @@ test('target presets: far-apart targets first, inside the stage, reach rows low 
   for (const list of [REACH, FULL]) {
     assert.equal(list.length, 8);
     for (const t of list) assert.ok(t.u >= 40 && t.u <= 1960 && t.v >= 40 && t.v <= 760, JSON.stringify(t));
-    // The first two targets are the bottom corners: 9 m apart, on the row farthest from the sensor.
+    // The first two targets are the lower corners: 4.6 m apart on one row.
     assert.ok(list[1].u - list[0].u > 1800);
     assert.equal(list[0].v, list[1].v);
-    assert.ok(list[0].v > 700);
+    assert.ok(list[0].v >= 640);
+    // Nothing low at the centre: a sensor under the bottom edge is 0.2 to 0.4 m from there.
+    for (const t of list) assert.ok(Math.hypot(t.u / 400 - 2.5, t.v / 400 - 2.18) > 0.8, 'target too close to the sensor: ' + JSON.stringify(t));
   }
-  // Reach preset at the default 1.8 m: rows 2.2 m and 3.6 m below the top edge.
-  assert.deepEqual([...new Set(REACH.map((t) => t.v))].sort((a, b) => a - b), [440, 720]);
+  // The wall is 2 m tall with its bottom edge 0.4 m above the stage floor. Reach preset at
+  // the default 1.8 m: rows 0.4 m and 1.4 m above the bottom edge (0.6 m and 1.6 m below the top).
+  assert.deepEqual([...new Set(REACH.map((t) => t.v))].sort((a, b) => a - b), [240, 640]);
+  // Full preset: 0.2 m inside the top and bottom edges, and the middle.
   assert.deepEqual([...new Set(FULL.map((t) => t.v))].sort((a, b) => a - b), [80, 400, 720]);
+  assert.deepEqual([...new Set(FULL.map((t) => t.u))].sort((a, b) => a - b), [80, 1000, 1920]);
   // A wall whose bottom edge is 1 m above the floor leaves 0.8 m of reach: rows 0.3 m and
   // 0.8 m above the bottom edge.
   const raised = calib.targets('reach', { wallBottom: 1 });
-  assert.deepEqual([...new Set(raised.map((t) => t.v))].sort((x, y) => x - y), [640, 740]);
+  assert.deepEqual([...new Set(raised.map((t) => t.v))].sort((x, y) => x - y), [480, 680]);
   // The rows never come closer together than 0.5 m, even for a short reach.
   const low = calib.targets('reach', { reachHeight: 0.8 });
   const rows = [...new Set(low.map((t) => t.v))].sort((x, y) => x - y);
-  assert.ok(rows[1] - rows[0] >= 100 && rows[1] <= 760);
+  assert.ok(rows[1] - rows[0] >= 200 && rows[1] <= 760);
   // A tall reach never leaves the wall.
   assert.ok(Math.min(...calib.targets('reach', { reachHeight: 4 }).map((t) => t.v)) >= 80);
   assert.equal(calib.targets('nonsense', {}), null);
+  // Another wall is only other numbers: 10 m x 4 m reaching the floor, as first assumed.
+  const old = calib.targets('reach', { wallWidth: 10, wallBottom: 0 });
+  assert.deepEqual([...new Set(old.map((t) => t.v))].sort((a, b) => a - b), [440, 720]);
+  assert.deepEqual(old.slice(0, 2).map((t) => t.u), [80, 1920]);
+  // A height that does not follow from the width is used for the rows.
+  const tall = calib.targets('full', { wallWidth: 5, wallHeight: 2.5 });
+  assert.deepEqual([...new Set(tall.map((t) => t.v))].sort((a, b) => a - b), [80, 400, 720]);
 });
 
 test('similarity: recovers a known map exactly, with and without mirroring', () => {
   for (const mirror of [false, true]) {
     for (const yaw of [0, 3.5, -4]) {
-      const r = rig({ yaw, mirror, sensorX: 5.2, sensorY: -0.3 });
+      const r = rig({ yaw, mirror, sensorX: 2.6, sensorY: 2.2 });
       const fit = calib.solve(capture(r, REACH, 0), {});
       assert.equal(fit.ok, true);
       assert.equal(fit.model, 'similarity');
@@ -101,13 +121,33 @@ test('similarity: recovers a known map exactly, with and without mirroring', () 
       assert.equal(fit.mirrorDecided, 'data');
       assert.ok(fit.rmsCm < 0.01, 'rms ' + fit.rmsCm);
       assert.ok(cornerError(r, fit.matrix) < 0.01);
-      assert.ok(Math.abs(fit.scale - 200) < 1e-6);
-      assert.ok(Math.abs(fit.widthM - 10) < 1e-3);
-      assert.ok(Math.abs(fit.sensor.aboveTopM - 0.3) < 1e-3 && Math.abs(fit.sensor.fromLeftM - 5.2) < 1e-3);
+      assert.ok(Math.abs(fit.scale - 400) < 1e-6);
+      assert.ok(Math.abs(fit.widthM - 5) < 1e-3 && Math.abs(fit.heightM - 2) < 1e-3);
+      assert.equal(fit.sensor.side, 'bottom');
+      assert.ok(Math.abs(fit.sensor.belowBottomM - 0.2) < 1e-3 && Math.abs(fit.sensor.fromLeftM - 2.6) < 1e-3);
+      assert.match(fit.checks.find((c) => c.id === 'sensor').text, /0\.20 m below the bottom edge, 2\.60 m from the left/);
       assert.equal(fit.level, 'green');
       assert.deepEqual(fit.outliers, []);
     }
   }
+});
+
+test('the first assumed wall still solves: 10 m wide, sensor above the top edge', () => {
+  const r = rig({ top: true, yaw: 2, mirror: true, sensorX: 5.2, sensorY: -0.3 });
+  const targets = calib.targets('reach', { wallWidth: 10, wallBottom: 0 });
+  const fit = calib.solve(capture(r, targets, 0), { wallWidth: 10 });
+  assert.equal(fit.model, 'similarity');
+  assert.equal(fit.mirror, true);
+  assert.ok(cornerError(r, fit.matrix) < 0.01);
+  assert.ok(Math.abs(fit.scale - 200) < 1e-6 && Math.abs(fit.widthM - 10) < 1e-3);
+  assert.equal(fit.sensor.side, 'top');
+  assert.ok(Math.abs(fit.sensor.aboveTopM - 0.3) < 1e-3 && Math.abs(fit.sensor.fromLeftM - 5.2) < 1e-3);
+  assert.equal(fit.level, 'green');
+  // The same points judged against the venue's 5 m: the width check says so.
+  assert.equal(calib.solve(capture(r, targets, 0), {}).checks.find((c) => c.id === 'width').level, 'red');
+  // Wall settings that do not have the stage's 5:2 shape are pointed out.
+  assert.ok(calib.solve(capture(r, targets, 0), { wallWidth: 10, wallHeight: 3 }).checks.some((c) => c.id === 'shape' && c.level === 'amber'));
+  assert.ok(!fit.checks.some((c) => c.id === 'shape'));
 });
 
 test('two points: the sensor position decides the mirror, and the result asks for more points', () => {
@@ -129,9 +169,9 @@ test('two points: the sensor position decides the mirror, and the result asks fo
 
 test('two points: when the sensor position cannot decide either, the mirror stays undecided', () => {
   // Two targets on one line fit both orientations exactly. The sensor's own position (it must
-  // be just outside the wall) normally settles it; a sensor 3 m above the wall with targets on
+  // be just outside the wall) normally settles it; a sensor 3 m below the wall with targets on
   // the middle row looks impossible both ways, so nothing can.
-  const far = rig({ sensorY: -3 });
+  const far = rig({ sensorY: 5 });
   const und = calib.solve(capture(far, [{ u: 80, v: 400 }, { u: 1920, v: 400 }], 0), {});
   assert.equal(und.mirrorDecided, 'undecided');
   assert.ok(und.checks.some((c) => c.id === 'mirror' && c.level === 'red'));
@@ -146,7 +186,7 @@ test('noise: reach preset, 2 cm touch error, the similarity holds the top corner
   const rnd = random(11);
   const errors = [];
   for (let trial = 0; trial < 300; trial++) {
-    const r = rig({ yaw: (rnd() - 0.5) * 10, mirror: trial % 2 === 0, sensorX: 5 + (rnd() - 0.5) * 0.6, sensorY: -0.15 - rnd() * 0.25 });
+    const r = rig({ yaw: (rnd() - 0.5) * 10, mirror: trial % 2 === 0, sensorX: 2.5 + (rnd() - 0.5) * 0.4, sensorY: 2.15 + rnd() * 0.10 });
     const fit = calib.solve(capture(r, REACH, 0.02, rnd), {});
     assert.equal(fit.model, 'similarity');
     assert.equal(fit.mirror, trial % 2 === 0);
@@ -159,7 +199,7 @@ test('noise: reach preset, 2 cm touch error, the similarity holds the top corner
   assert.ok(p95 < 6.0, '95th percentile corner error ' + p95.toFixed(2) + ' cm');
 });
 
-test('reach preset extrapolation: an affine fit is far worse at the top of the wall', () => {
+test('reach preset extrapolation: an affine fit is clearly worse at the corners of the wall', () => {
   const rnd = random(23);
   let sim = 0, aff = 0;
   const trials = 300;
@@ -171,7 +211,19 @@ test('reach preset extrapolation: an affine fit is far worse at the top of the w
   }
   sim /= trials; aff /= trials;
   assert.ok(sim < 3.5, 'similarity ' + sim.toFixed(2) + ' cm');
-  assert.ok(aff > 1.7 * sim, 'affine ' + aff.toFixed(2) + ' cm against similarity ' + sim.toFixed(2) + ' cm');
+  // On the 2 m wall the two rows are a metre apart and the corners 0.6 m beyond them: the
+  // affine fit loses by half, not by the factor of two it lost by on a 4 m wall.
+  assert.ok(aff > 1.4 * sim, 'affine ' + aff.toFixed(2) + ' cm against similarity ' + sim.toFixed(2) + ' cm');
+  // With rows only half a metre apart (a short reach) it is far worse.
+  const LOW = calib.targets('reach', { reachHeight: 1.2 });
+  let simLow = 0, affLow = 0;
+  for (let trial = 0; trial < trials; trial++) {
+    const r = rig({ yaw: (rnd() - 0.5) * 6 });
+    const pts = capture(r, LOW, 0.02, rnd);
+    simLow += cornerError(r, calib.fitSimilarity(pts, false).matrix);
+    affLow += cornerError(r, calib.fitAffine(pts).matrix);
+  }
+  assert.ok(affLow > 2 * simLow, 'short reach: affine ' + (affLow / trials).toFixed(2) + ' cm against similarity ' + (simLow / trials).toFixed(2) + ' cm');
 });
 
 test('a 2 degree plane tilt changes nothing that matters: similarity, sub-centimetre', () => {
@@ -208,13 +260,17 @@ test('model selection: affine is never chosen without cause or without span', ()
   }
   assert.ok(chosen <= 4, 'affine chosen ' + chosen + ' times in 400 clean runs');
 
-  // Stretched picture but only reachable targets: stay with the similarity and warn.
+  // Stretched picture but targets on a narrow band only (a short reach: rows 0.5 m apart on
+  // the 2 m wall): stay with the similarity and warn.
   const stretched = rig({ stretchV: 1.05 });
-  const fit = calib.solve(capture(stretched, REACH, 0.003, rnd), {});
+  const fit = calib.solve(capture(stretched, calib.targets('reach', { reachHeight: 1.2 }), 0.003, rnd), {});
   assert.equal(fit.model, 'similarity');
   assert.match(fit.reason, /span/);
   assert.ok(fit.stretch.warn, JSON.stringify(fit.stretch));
   assert.ok(fit.checks.some((c) => c.id === 'stretch'));
+
+  // The default reach rows span half the height of this wall, which is enough to see it.
+  assert.equal(calib.solve(capture(stretched, REACH, 0.003, rnd), {}).model, 'affine');
 
   // A hand is seen at a different place on each row: never fit that as stretch.
   const hand = calib.solve(capture(rig({ stretchV: 1.05 }), FULL, 0.003, rnd), { probe: 'hand' });
@@ -261,12 +317,12 @@ test('four points: a bad one cannot be named, but the set is reported as inconsi
 test('review checks: width against the setting, sensor position, residuals in centimetres', () => {
   const r = rig({ yaw: 1 });
   const pts = capture(r, REACH, 0, null);
-  // The real wall is 9.6 m wide but the setting says 10: amber, with advice.
+  // The real wall is 4.8 m wide but the setting says 5: amber, with advice.
   const narrow = pts.map((p) => ({ id: p.id, u: p.u, v: p.v, x: p.x * 0.96, y: p.y * 0.96 }));
-  const fit = calib.solve(narrow, { wallWidth: 10 });
-  assert.ok(Math.abs(fit.widthM - 9.6) < 0.01);
+  const fit = calib.solve(narrow, { wallWidth: 5 });
+  assert.ok(Math.abs(fit.widthM - 4.8) < 0.01);
   assert.equal(fit.checks.find((c) => c.id === 'width').level, 'amber');
-  assert.equal(calib.solve(narrow, { wallWidth: 9.6 }).checks.find((c) => c.id === 'width').level, 'green');
+  assert.equal(calib.solve(narrow, { wallWidth: 4.8 }).checks.find((c) => c.id === 'width').level, 'green');
   assert.equal(calib.solve(pts.map((p) => ({ id: p.id, u: p.u, v: p.v, x: p.x * 0.9, y: p.y * 0.9 })), {}).checks.find((c) => c.id === 'width').level, 'red');
 
   // A residual of 3 cm on one point is reported as 3 cm.

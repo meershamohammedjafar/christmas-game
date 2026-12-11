@@ -34,13 +34,32 @@ function random(seed) {
   return next;
 }
 
+// The session, mode and persistence tests below run on the first assumed wall: 10 m x 4 m
+// reaching the floor, sensor above the top edge. Their bridges are given that wall through
+// the settings file, the way a technician would enter another wall's size. The venue wall
+// (5 m x 2 m, sensor under the bottom edge), which the defaults now describe, has tests of
+// its own at the end of this file and in test/e2e.test.js.
+const OLD_WALL = { wallWidth: 10, wallHeight: 4, wallBottom: 0, bottomStrip: null };
+function oldWall(dir) {
+  const file = path.join(dir, 'settings.json');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify(OLD_WALL));
+  return dir;
+}
+
 // A flat world in the scan plane: a 10 x 4 m wall (X across, Y down, metres), a floor line
 // under it, a post beside each edge, open mall beyond. Balls and probes are circles.
+// venue: true gives the venue instead: a 5 x 2 m wall at 400 px per metre, the stage floor
+// 0.4 m under it, a loudspeaker face beside each edge, the canopy along the top, and the
+// sensor 0.18 m under the bottom edge at the centre, looking up.
 function makeWorld(options) {
-  const o = Object.assign({ sensorX: 5, sensorY: -0.25, yaw: 0, mirror: false, step: 48, phase: 72, noise: 0.003, seed: 1 }, options);
+  const venue = !!(options && options.venue);
+  const o = Object.assign({ sensorX: venue ? 2.5 : 5, sensorY: venue ? 2.18 : -0.25, yaw: 0, mirror: false, step: 48, phase: 72, noise: 0.003, seed: 1 }, options);
   const rnd = random(o.seed);
-  const w = { o, segments: [[-4, 4.05, 14, 4.05], [-0.4, 1.0, -0.4, 4.05], [10.4, 1.0, 10.4, 4.05]], circles: [], seq: 0 };
-  const c = Math.cos(o.yaw * DEG), s = Math.sin(o.yaw * DEG), m = o.mirror ? -1 : 1;
+  const w = { o, venue, px: venue ? 400 : 200, circles: [], seq: 0,
+    segments: venue ? [[-1, 2.4, 6, 2.4], [-0.25, 0.4, -0.25, 2.4], [5.25, 0.4, 5.25, 2.4], [-1, -0.04, 6, -0.04]]
+      : [[-4, 4.05, 14, 4.05], [-0.4, 1.0, -0.4, 4.05], [10.4, 1.0, 10.4, 4.05]] };
+  const turn = (o.yaw + (venue ? 180 : 0)) * DEG;        // looking up is half a turn from looking down
+  const c = Math.cos(turn), s = Math.sin(turn), m = o.mirror ? -1 : 1;
   w.toWall = (x, y) => ({ X: (c * x + s * y) * m + o.sensorX, Y: -s * x + c * y + o.sensorY });
   w.cast = (az) => {
     const a = (az / 100 - 180) * DEG;
@@ -107,7 +126,8 @@ function makeWorld(options) {
   };
   w.truth = () => {
     const a = w.toWall(0, 0), bx = w.toWall(1, 0), by = w.toWall(0, 1);
-    return [(bx.X - a.X) * 200, (by.X - a.X) * 200, a.X * 200, (bx.Y - a.Y) * 200, (by.Y - a.Y) * 200, a.Y * 200];
+    const k = w.px;
+    return [(bx.X - a.X) * k, (by.X - a.X) * k, a.X * k, (bx.Y - a.Y) * k, (by.Y - a.Y) * k, a.Y * k];
   };
   return w;
 }
@@ -116,7 +136,7 @@ const ball = (x, y, d) => ({ x, y, r: (d || 0.15) / 2 });
 
 // A bridge fed with whole scans from a world, on a clock the test controls.
 function harness(world, dir, id) {
-  const h = { bridge: new Bridge({ dataDir: dir || tmpDir() }), t: 100, msgs: [], world, id: id || '10.10.10.101' };
+  const h = { bridge: new Bridge({ dataDir: world.venue ? dir || tmpDir() : oldWall(dir || tmpDir()) }), t: 100, msgs: [], world, id: id || '10.10.10.101' };
   h.bridge.on('msg', (topic, data) => h.msgs.push({ t: topic, d: data }));
   h.step = (n) => {
     for (let i = 0; i < (n === undefined ? 1 : n); i++) {
@@ -143,7 +163,7 @@ function harness(world, dir, id) {
   h.touch = (index, offset) => {
     const c = h.until('target', index);
     const tg = c.targets[index];
-    world.circles = [ball(tg.u / 200 + (offset ? offset[0] : 0), tg.v / 200 + (offset ? offset[1] : 0))];
+    world.circles = [ball(tg.u / world.px + (offset ? offset[0] : 0), tg.v / world.px + (offset ? offset[1] : 0))];
     h.until('lift', index);
     world.circles = [];
   };
@@ -163,11 +183,12 @@ function harness(world, dir, id) {
 function matrixError(world, matrix) {
   const truth = world.truth();
   let worst = 0;
+  const k = world.venue ? 0.5 : 1;                      // the venue's wall is half the size
   for (const [x, y] of [[-4, 0.3], [4, 0.3], [-5, 4], [5, 4], [0, 2]]) {
-    const a = calib.apply(matrix, x, y), b = calib.apply(truth, x, y);
-    worst = Math.max(worst, Math.hypot(a.u - b.u, a.v - b.v) / 2);
+    const a = calib.apply(matrix, x * k, y * k), b = calib.apply(truth, x * k, y * k);
+    worst = Math.max(worst, Math.hypot(a.u - b.u, a.v - b.v) / world.px * 100);
   }
-  return worst;   // centimetres at 200 px per metre
+  return worst;   // centimetres
 }
 
 test('a new bridge is idle, uncalibrated, and says so', () => {
@@ -743,7 +764,7 @@ test('a forgotten technician session returns to the game after twenty minutes', 
 test('two sensors: calibrated together, one ball is one hit, either sensor alone is enough', () => {
   const left = makeWorld({ sensorX: 2.5, yaw: 1, seed: 11 }), right = makeWorld({ sensorX: 7.5, yaw: -1, mirror: true, seed: 12, phase: 40 });
   const dir = tmpDir();
-  const bridge = new Bridge({ dataDir: dir });
+  const bridge = new Bridge({ dataDir: oldWall(dir) });
   const msgs = [];
   bridge.on('msg', (t, d) => msgs.push({ t, d }));
   let t = 100;
@@ -1141,6 +1162,10 @@ test('server command line: --lidar, --replay and their options', () => {
   assert.deepEqual(r.source, { type: 'replay', file: path.resolve('a.pavo'), loop: false });
   assert.equal(r.dataDir, path.resolve('x'));
   assert.equal(server.parseArgs(['--lidar-port', '2400']).lidar, null, 'options alone do not switch the sensor on');
+  // a recording replayed under the address of the sensor that made it
+  assert.equal(server.parseArgs(['--replay', 'a.pavo', '--replay-as', '10.10.10.101']).lidar.source.id, '10.10.10.101');
+  assert.equal(server.parseArgs(['--replay-as', '10.10.10.101', '--replay', 'a.pavo']).lidar.source.id, '10.10.10.101');
+  assert.equal(server.parseArgs(['--lidar', '--replay-as', '10.10.10.101']).lidar.source.id, undefined, 'only a replay takes the name');
 });
 
 test('server with a sensor: routes, event topics, and who receives the high-rate streams', async () => {
@@ -1251,5 +1276,79 @@ test('server with a sensor: routes, event topics, and who receives the high-rate
   } finally {
     game.close(); plan.close(); wall.close();
     await app.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------
+// The venue wall: what the defaults describe
+
+test('venue: the defaults are the 5 m x 2 m wall 0.4 m above the stage, with targets to match', () => {
+  const d = defaults();
+  assert.deepEqual([d.wallWidth, d.wallHeight, d.wallBottom, d.reachHeight], [5, 2, 0.4, 1.8]);
+  assert.equal(d.bottomStrip, 0, 'balls on the floor lie 0.4 m under the picture: no ignore strip');
+  assert.deepEqual([d.ballDiameter, d.planeOffset, d.mergeWindow, d.minWidth], [0.15, 0.10, 0.15, null]);
+  const b = new Bridge({ dataDir: tmpDir() });
+  const st = b.state();
+  assert.ok(Math.abs(st.derived.mergeGate - 0.40) < 1e-9 && st.derived.bottomStrip === 0);
+  // Reach: rows 0.4 m and 1.4 m above the bottom edge. Full: the whole height.
+  assert.deepEqual([...new Set(st.presets.reach.map((t) => t.v))].sort((x, y) => x - y), [240, 640]);
+  assert.deepEqual([...new Set(st.presets.full.map((t) => t.v))].sort((x, y) => x - y), [80, 400, 720]);
+  // No target within 0.8 m of a sensor under the bottom centre.
+  for (const t of st.presets.reach.concat(st.presets.full)) assert.ok(Math.hypot(t.u / 400 - 2.5, t.v / 400 - 2.18) > 0.8, JSON.stringify(t));
+  // The targets follow the wall settings.
+  b.command({ cmd: 'settings', set: { reachHeight: 1.5 } });
+  assert.deepEqual([...new Set(b.state().presets.reach.map((t) => t.v))].sort((x, y) => x - y), [360, 640]);
+  // The plane-offset advice: about three quarters of the ball.
+  const codes = () => b.status().warnings.map((w) => w.code).filter((c) => c === 'plane-offset');
+  assert.deepEqual(codes(), []);
+  b.command({ cmd: 'settings', set: { ballDiameter: 0.12, planeOffset: 0.095 } });
+  assert.deepEqual(codes(), []);
+  b.command({ cmd: 'settings', set: { planeOffset: 0.11 } });
+  assert.match(b.status().warnings.find((w) => w.code === 'plane-offset').text, /9\.4 cm.*barely reaches/);
+  b.command({ cmd: 'settings', set: { planeOffset: 0.06 } });
+  assert.match(b.status().warnings.find((w) => w.code === 'plane-offset').text, /fast balls/);
+});
+
+test('venue: a session with the sensor under the bottom edge; hits land where the ball is, the floor stays out', () => {
+  for (const mirror of [false, true]) {
+    const world = makeWorld({ venue: true, yaw: 1.5, mirror, sensorX: 2.56, seed: 21 });
+    const h = harness(world);
+    h.calibrate('full');
+    const fit = h.bridge.calibration.sensors[h.id].fit;
+    assert.equal(fit.model, 'similarity');
+    assert.equal(fit.mirror, mirror);
+    assert.equal(fit.sensor.side, 'bottom');
+    assert.ok(Math.abs(fit.sensor.belowBottomM - 0.18) < 0.02 && Math.abs(fit.sensor.fromLeftM - 2.56) < 0.02, JSON.stringify(fit.sensor));
+    assert.ok(Math.abs(fit.widthM - 5) < 0.03 && Math.abs(fit.heightM - 2) < 0.015);
+    assert.equal(fit.level, 'green', JSON.stringify(fit.checks));
+    assert.match(fit.checks.find((c) => c.id === 'sensor').text, /below the bottom edge/);
+    assert.ok(matrixError(world, fit.matrix) < 1.5, 'fit error ' + matrixError(world, fit.matrix));
+
+    h.cmd({ cmd: 'game' });
+    h.msgs.length = 0;
+    const game = () => h.of('cmd');
+    // Top corner, centre, just over the sensor, and the bottom edge far out: no strip is ignored.
+    const spots = [[0.3, 0.2], [2.5, 1.0], [2.5, 1.75], [4.6, 1.9]];
+    for (const [X, Y] of spots) {
+      world.circles = [ball(X, Y)];
+      h.step(2);
+      world.circles = [];
+      h.step(12);
+      const hits = game();
+      assert.equal(hits.length, spots.indexOf(spots.find((p) => p[0] === X && p[1] === Y)) + 1, 'ball at ' + X + ', ' + Y);
+      const last = hits[hits.length - 1];
+      assert.ok(Math.hypot(last.x * 5 - X, last.y * 2 - Y) < 0.04, 'hit at ' + (last.x * 5).toFixed(2) + ', ' + (last.y * 2).toFixed(2) + ' for a ball at ' + X + ', ' + Y);
+    }
+    // A ball lying on the stage floor against the wall, and one landing on the strip beside
+    // the sensor: both in the plane, both below the picture.
+    const before = game().length;
+    world.circles = [ball(1.2, 2.325)];
+    h.step(40);
+    world.circles = [ball(2.9, 2.2)];
+    h.step(3);
+    world.circles = [];
+    h.step(20);
+    assert.equal(game().length, before, 'nothing below the picture is a hit');
+    assert.deepEqual(h.bridge.status().obstructions, []);
   }
 });

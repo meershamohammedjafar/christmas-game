@@ -9,8 +9,13 @@
 // Why it is built this way: a thrown ball is inside the plane for 10 to 40 ms and the beam
 // comes round every 32 ms, so most balls are seen in ONE scan and some in none. Nothing here
 // waits for a second scan before firing. What keeps false hits out instead: the background
-// margin, a minimum number of neighbouring beams, a size limit, the wall rectangle, and a
-// guard that drops scans in which the whole scene moved (sensor shake).
+// margin, a minimum number of neighbouring beams and a minimum width, a size limit, the wall
+// rectangle, and a guard that drops scans in which the whole scene moved (sensor shake).
+//
+// The defaults are for the venue: a 5 m x 2 m wall 0.4 m above the stage floor with the
+// sensor under its bottom edge, so no beam is longer than 3.5 m and balls on the floor lie
+// outside the picture. tools/detection-study.js is where the numbers were tried out (on the
+// simulator only; nothing here has seen a real ball yet).
 //
 // Units: metres and seconds. Azimuth in 0.01 degree as the sensor sends it. "Wall metres"
 // (X across from the left edge, Y down from the top edge) come from the calibration.
@@ -19,25 +24,29 @@ const { FOV_MIN, FOV_MAX } = require('./pavo.js');
 
 const DEG = Math.PI / 180;
 const FINE = 10;                                    // lookup raster: 0.1 degree
+const WIDE = 200;                                   // how far a knocked sensor may turn: 2 degrees
 const NFINE = (FOV_MAX - FOV_MIN) / FINE + 1;
 const STAGE_W = 2000;
 const STAGE_H = 800;
 
 // Detection settings. null means "derive it", see resolve().
 const DEFAULTS = {
-  ballDiameter: 0.15,      // m. 15 cm foam balls or larger; small balls are missed too often
-  planeOffset: 0.10,       // m, scan plane to wall face as measured on site (about 0.65 x ball)
+  ballDiameter: 0.15,      // m. See docs/detection-study.md for what smaller balls cost
+  planeOffset: 0.10,       // m, scan plane to wall face as measured on site (best: 0.78 x ball)
   margin: 0.04,            // m nearer than the background before a point counts (+0.5% of range)
-  edgeMargin: 0.20,        // m, the same for directions where the background is unsteady
+  edgeMargin: 0.20,        // m, the same for directions that look past the edge of something
   minPoints: 2,            // neighbouring beams a ball needs at any range
+  minWidth: null,          // m a ball must measure across the beams; null = a quarter of the ball
   singlePoint: 'confirm',  // one-beam sightings: 'off', 'confirm' (needs a second sighting) or 'fire'
   singlePointRange: 4,     // m, one-beam sightings are only considered beyond this range
+                           // (nothing on the 5 m x 2 m wall is that far from the sensor)
   minIntensity: 0,         // returns weaker than this are ignored (0 = keep all)
   edgeLeft: 0.03,          // m a hit may lie outside each wall edge (calibration error only)
   edgeRight: 0.03,
   edgeTop: 0.03,
-  bottomStrip: null,       // m along the bottom where nothing fires; null = ball + 5 cm
-  mergeWindow: 0.25,       // s, sightings this close in time belong to one ball
+  bottomStrip: 0,          // m along the bottom edge where nothing fires. 0 for a wall well above
+                           // the floor; null = ball + 5 cm, for a wall that balls can lie against
+  mergeWindow: 0.15,       // s, sightings this close in time belong to one ball
   mergeGate: null,         // m, and this close in space; null = max(0.30, 4 x planeOffset)
   obstructionAfter: 0.25,  // s in view before something counts as an obstruction
   clearTime: 0.5,          // s an obstruction's area must be empty before it is forgotten
@@ -51,8 +60,10 @@ const DEFAULTS = {
 // Fills in the derived values. Returns a new object; unknown keys are kept.
 function resolve(settings) {
   const s = Object.assign({}, DEFAULTS, settings);
-  if (s.bottomStrip === null || s.bottomStrip === undefined) s.bottomStrip = s.ballDiameter + 0.05;
+  if (s.bottomStrip === undefined) s.bottomStrip = DEFAULTS.bottomStrip;
+  if (s.bottomStrip === null) s.bottomStrip = s.ballDiameter + 0.05;
   if (s.mergeGate === null || s.mergeGate === undefined) s.mergeGate = Math.max(0.30, 4 * s.planeOffset);
+  if (s.minWidth === null || s.minWidth === undefined) s.minWidth = 0.25 * s.ballDiameter;
   return s;
 }
 
@@ -71,9 +82,17 @@ function percentile(sorted, q) {
 //     foreground, because the near side is its reference;
 //   - the sensor may come back from a power cycle with its beams shifted by a fraction of a
 //     step and the background still applies.
-// Directions next to a range step, next to a no-return direction, or that return only now and
-// then are marked "edge"; the Detector uses a much larger margin there. Directions that never
-// return have no reference: anything seen there is foreground (a ball against the open mall).
+// Directions next to a range step look past the edge of something: a small turn of the
+// sensor moves that edge across the beam. They are marked "edge" and the Detector uses a
+// much larger margin there. Directions that return only now and then, or that have such a
+// neighbour, but show no range step are "weak": a dark surface at the limit of the sensor's
+// range, like the black canopy over the wall towards its corners. When they return they
+// return about the right range, so they keep the normal margin; treating them as edges
+// would blind the strip of wall in front of them. They get 3 cm on top as a precaution: a
+// return at the limit of detection is learned from few readings, and a real sensor may
+// read such a surface a little shorter when the return happens to be stronger. Neither
+// the simulator nor the one real recording shows that effect, so the 3 cm are untested.
+// Directions that never return have no reference: anything seen there is foreground.
 class Background {
   constructor() {
     this.ready = false;
@@ -90,7 +109,9 @@ class Background {
     this.ref = new Float32Array(NFINE).fill(Infinity);
     this.own = new Float32Array(NFINE).fill(NaN);    // what this angle normally reads (median)
     this.extra = new Float32Array(NFINE);            // added margin for jittery directions
+    this.wide = new Float32Array(NFINE).fill(Infinity);   // nearer surface within 2 degrees, across a range step
     this.edge = new Uint8Array(NFINE);
+    this.weak = new Uint8Array(NFINE);
     this.patch = new Float32Array(NFINE).fill(Infinity);   // absorbed obstructions
     this.patches = [];
     this._cap = null;
@@ -172,8 +193,10 @@ class Background {
         }
       }
       this.ref[b] = near;
-      this.edge[b] = valid > 0 && (unsteady > 0 || far - near > Math.max(0.08, 0.03 * near)) ? 1 : 0;
-      this.extra[b] = Math.min(0.15, 2 * Math.max(0, jitter - 0.01));
+      const stepped = far - near > Math.max(0.08, 0.03 * near);
+      this.edge[b] = valid > 0 && stepped ? 1 : 0;
+      this.weak[b] = valid > 0 && unsteady > 0 && !stepped ? 1 : 0;
+      this.extra[b] = Math.min(0.15, 2 * Math.max(0, jitter - 0.01)) + (this.weak[b] ? 0.03 : 0);
       // What this exact angle normally reads: between two steady neighbours, a straight
       // line (a floor seen at a slant changes by centimetres per beam step).
       const f = (az - this.az0) / step;
@@ -183,6 +206,26 @@ class Background {
       else if (ok0 && f - j0 <= 0.5) this.own[b] = this.mid[j0];
       else if (ok1 && j1 - f <= 0.5) this.own[b] = this.mid[j1];
       else this.own[b] = NaN;
+    }
+    // Per cell: the nearest background within 2 degrees that lies on the near side of a range
+    // step (the top of a loudspeaker under a beam that passes just over it). Walking away
+    // from the cell, a step is where the reference drops by more than a smooth surface ever
+    // does between two cells; everything from there on counts.
+    const reachWide = WIDE / FINE;
+    for (let b = 0; b < NFINE; b++) {
+      let near = Infinity;
+      for (const dir of [-1, 1]) {
+        let stepped = false, prev = this.ref[b];
+        for (let n = 1; n <= reachWide; n++) {
+          const k = b + dir * n;
+          if (k < 0 || k >= NFINE) break;
+          const r = this.ref[k];
+          if (r < prev - Math.max(0.08, 0.03 * r)) stepped = true;
+          if (stepped && r < near) near = r;
+          prev = r;
+        }
+      }
+      this.wide[b] = near;
     }
     this.ready = true;
   }
@@ -209,13 +252,14 @@ class Background {
       if (this.spread[j] > 0.03) noisy++;
       if (this.p5[j] > 0) { near = Math.min(near, this.p5[j]); far = Math.max(far, this.mid[j]); }
     }
-    let edges = 0;
-    for (let b = 0; b < NFINE; b++) edges += this.edge[b];
+    let edges = 0, weak = 0;
+    for (let b = 0; b < NFINE; b++) { edges += this.edge[b]; weak += this.weak[b]; }
     return {
       ready: this.ready, scans: this.scans, step: this.step, directions: this.p5.length,
       returning, flicker, silent,
       noisy,                                  // directions whose range jitters by over 3 cm
       edgeFraction: Math.round(edges / NFINE * 1000) / 1000,
+      weakFraction: Math.round(weak / NFINE * 1000) / 1000,
       nearest: near === Infinity ? null : Math.round(near * 1000) / 1000,
       farthest: Math.round(far * 1000) / 1000,
       minIntensity: this.minIntensity,
@@ -291,9 +335,10 @@ class Background {
 // With a calibration set, each cluster inside the wall becomes a candidate with a kind:
 //   'ball'    plausible ball: fires
 //   'weak'    a single beam at long range: fires only as the HitMerger settings allow
-//   'small'   too few beams for a ball at that range (debris): never fires
+//   'small'   too few beams or too narrow for a ball (debris): never fires
 //   'wide'    too wide for a ball (arm, body): an obstruction, never fires
 //   'strip'   in the ignore strip along the bottom edge: never fires
+//   'edge'    a sliver of the background itself, seen by a sensor that was knocked: dropped
 // Clusters outside the wall rectangle are not candidates at all: people walk through the
 // plane beyond the wall edges.
 class Detector {
@@ -349,7 +394,7 @@ class Detector {
     if (!bg || !bg.ready || !tf) return;
     for (let b = 0; b < NFINE; b++) {
       const d = bg.own[b];
-      if (!(d > 0) || bg.edge[b]) continue;
+      if (!(d > 0) || bg.edge[b] || bg.weak[b]) continue;
       const a = ((FOV_MIN + b * FINE) / 100 - 180) * DEG;
       const x = d * Math.sin(a), y = d * Math.cos(a);
       const X = (tf.m[0] * x + tf.m[1] * y + tf.m[2]) / tf.su;
@@ -387,7 +432,7 @@ class Detector {
     if (bg.edge[b] && margin < this.s.edgeMargin) margin = this.s.edgeMargin;
 
     const own = bg.own[b];
-    if (own > 0 && !bg.edge[b]) {
+    if (own > 0 && !bg.edge[b] && !bg.weak[b]) {
       const dev = own - dist;
       if (dev > this.maxShort) this.maxShort = dev;
       if (-dev > this.maxLong) this.maxLong = -dev;
@@ -401,10 +446,13 @@ class Detector {
     // Neighbouring foreground beams belong together while their ranges agree within a
     // ball diameter. (How far apart in angle they may be is maxGap, checked above.)
     if (r.open && Math.abs(dist - r.open.distLast) > this.s.ballDiameter) this._close();
-    if (!r.open) r.open = { az: [], dist: [], t: [], inten: 0, azLast: az, distLast: dist, maxGap: 0, edge: 0 };
+    if (!r.open) r.open = { az: [], dist: [], t: [], inten: 0, azLast: az, distLast: dist, maxGap: 0, edge: 0, shifted: 0 };
     const c = r.open;
     c.az.push(az); c.dist.push(dist); c.t.push(t); c.inten += intensity;
     c.azLast = az; c.distLast = dist;
+    // Not nearer than a surface that the background shows within 2 degrees, across a range
+    // step: this point is what a turned sensor would get from that surface's edge.
+    if (!(dist < bg.wide[b] - margin)) c.shifted++;
     // One missing beam is tolerated; close to the sensor, where beams are millimetres
     // apart, up to 8 cm of missing surface.
     c.maxGap = Math.max(2.5 * r.step, 0.08 / dist / DEG * 100);
@@ -506,7 +554,7 @@ class Detector {
     r.clusters.push(c);
     if (!this.tf) return;
     this._classify(c, r.stepRad);
-    if (c.kind === 'outside') return;
+    if (c.kind === 'outside' || c.kind === 'edge') return;
     if (c.kind === 'ball' || c.kind === 'weak') r.balls++;
     // While streaming, a scan cannot be judged as a whole before its candidates leave; the
     // guard works from the previous scans and from what this revolution has shown so far.
@@ -557,6 +605,7 @@ class Detector {
       span, width, extent,
       intensity: o.inten / n,
       edge: o.edge === 1,
+      shifted: o.shifted || 0,     // points the background itself would give a turned sensor
       kind: null,
     };
   }
@@ -569,15 +618,23 @@ class Detector {
     c.Y = c.v / tf.sv;
     c.W = tf.W; c.H = tf.H;
     if (c.X < -s.edgeLeft || c.X > tf.W + s.edgeRight || c.Y < -s.edgeTop || c.Y > tf.H + 0.03) { c.kind = 'outside'; return; }
+    // A ball on or beside the sensor turns it for a moment. Every edge in the background then
+    // moves across a few beams, and those beams read the nearer surface next door: a sliver
+    // of "foreground" that is ball-sized at a few metres. A run this narrow in which no point
+    // is nearer than such a surface within 2 degrees is that sliver, not a ball. (The price:
+    // a ball in the band a few centimetres wide beside the outline of something that stands
+    // nearer to the sensor is not seen. At the venue every such thing is outside the picture.)
+    if (c.shifted === c.n && c.n <= Math.ceil(WIDE / 100 * DEG / stepRad) + 1) { c.kind = 'edge'; return; }
     const D = s.ballDiameter;
     const spacing = stepRad * c.range;
     if (c.extent > 2.2 * D) c.kind = 'wide';
     else if (c.Y > tf.H - s.bottomStrip) c.kind = 'strip';
     else {
-      // Close to the sensor many beams fit on a ball, so demand a good share of them:
-      // debris much smaller than a ball then never fires.
-      const need = Math.max(s.minPoints, Math.min(8, Math.floor(0.4 * D / spacing)));
-      if (c.core >= need) c.kind = 'ball';
+      // A ball must measure a quarter of its diameter across the beams, so close to the
+      // sensor, where beams are millimetres apart, debris much smaller than a ball never
+      // fires. Not more than a quarter: a fast ball is often caught while only a cap of it
+      // has reached the plane, and the plane cuts even a ball on the wall off-centre.
+      if (c.core >= s.minPoints && c.width >= s.minWidth - 1e-9) c.kind = 'ball';
       else if (c.core < s.minPoints && s.singlePoint !== 'off' && c.range >= s.singlePointRange) c.kind = 'weak';
       else c.kind = 'small';
     }
@@ -816,4 +873,4 @@ class HitMerger {
   }
 }
 
-module.exports = { DEFAULTS, resolve, Background, Detector, HitMerger, FINE, NFINE };
+module.exports = { DEFAULTS, resolve, Background, Detector, HitMerger, FINE, NFINE, WIDE };

@@ -10,43 +10,57 @@
 /* The wall page for setting up the ball sensor. It only shows what the server says
    (topics lidar, lidar.cal, lidar.live, lidar.hit); every button is on the phone page /sensor.
    Same fixed 2000 x 800 stage as the game, scaled the same way, so a target drawn here is
-   at the same place on the wall as a star drawn there. */
+   at the same place on the wall as a star drawn there. The game shows this page in a frame
+   laid over itself, so both always have exactly the same window. */
 :root{color-scheme:dark;--sky:#050a1f;--ink:#fff8e7;--soft:#c9d3f2;--dim:#8792b8;--gold:#f6c95b;--gold-hi:#fff1bf;--gold-lo:#b47f1f;--ok:#6ee7a8;--warn:#ffb648;--bad:#ff7a88;--see:#8fd3ff;--line:rgba(246,201,91,.38)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;background:#000;overflow:hidden}
 body{color:var(--ink);font:600 34px/1.3 Manrope,system-ui,sans-serif;cursor:none}
+[hidden]{display:none!important}
 #stage{position:fixed;left:0;top:0;width:2000px;height:800px;transform-origin:0 0;overflow:hidden;background:linear-gradient(#01030e 0,#061033 60%,#0b1a4a 100%);user-select:none;-webkit-user-select:none}
 #sky,#art{position:absolute;inset:0;width:100%;height:100%;display:block}
 #art{z-index:3;pointer-events:none}
 /* the gold edge shows the technician that the picture fills the wall exactly */
 #edge{position:absolute;inset:0;border:3px solid var(--line);z-index:1;pointer-events:none}
 
-/* ---------- message panel ---------- */
-#panel{position:absolute;z-index:2;left:50%;top:36px;transform:translateX(-50%);width:max-content;max-width:1240px;min-width:560px;text-align:center;padding:30px 60px 34px;border-radius:30px;background:rgba(4,8,26,.8);border:2px solid var(--line)}
-#panel[data-pos=middle]{top:50%;transform:translate(-50%,-50%)}
-#panel[data-pos=bottom]{top:auto;bottom:36px}
-#panel[data-pos=strip]{top:22px;padding:18px 44px 22px;max-width:1500px;background:rgba(4,8,26,.62)}
+/* ---------- message panel: placed by script where it covers no target ---------- */
+#panel{position:absolute;z-index:2;left:1000px;top:400px;transform:translate(-50%,-50%);width:max-content;max-width:1500px;min-width:520px;text-align:center;padding:28px 58px 32px;border-radius:30px;background:rgba(4,8,26,.84);border:2px solid var(--line)}
 #kicker{font-size:28px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--gold)}
 #title{font:700 78px/1.08 Cinzel,Georgia,serif;margin-top:6px;color:var(--gold-hi);text-wrap:balance}
 #panel[data-tone=ok] #title{color:var(--ok)}
 #panel[data-tone=warn] #title{color:var(--warn)}
 #panel[data-tone=bad] #title{color:var(--bad)}
-#panel[data-pos=strip] #title{font-size:56px}
-#big{font:800 230px/0.95 Cinzel,Georgia,serif;color:var(--gold-hi);font-variant-numeric:tabular-nums;margin:8px 0 2px}
+#big{font:800 230px/0.95 Cinzel,Georgia,serif;color:var(--gold-hi);font-variant-numeric:tabular-nums;margin:8px 0 2px;white-space:nowrap}
 #big small{font:700 44px/1 Manrope,system-ui,sans-serif;color:var(--soft);margin-left:18px;letter-spacing:.02em}
-#panel[data-pos=strip] #big{font-size:150px;margin:0}
-#bar{height:16px;border-radius:8px;background:rgba(255,255,255,.14);overflow:hidden;margin:22px auto 4px;width:620px}
+#bar{height:16px;border-radius:8px;background:rgba(255,255,255,.14);overflow:hidden;margin:22px auto 4px;width:620px;max-width:100%}
 #bar i{display:block;height:100%;width:0;background:var(--gold);transition:width .12s linear}
 #sub{margin-top:12px;color:var(--soft);font-size:36px;line-height:1.32}
 #sub div+div{margin-top:6px}
 #sub .ok{color:var(--ok)}#sub .warn{color:var(--warn)}#sub .bad{color:var(--bad)}#sub .dim{color:var(--dim);font-size:30px}
 #sub b{color:var(--ink)}
-#panel[data-pos=strip] #sub{font-size:32px;margin-top:6px}
 .row{display:flex;align-items:center;justify-content:center;gap:56px}
 .row>div{min-width:0}
+/* compact: while targets are on the wall the panel has to fit between them */
+#panel[data-size=s]{padding:16px 40px 20px;min-width:0;border-radius:24px}
+#panel[data-size=s] #kicker{font-size:25px}
+#panel[data-size=s] #title{font-size:54px}
+#panel[data-size=s] #sub{font-size:30px;margin-top:6px}
+#panel[data-size=s] #sub .dim{font-size:27px}
+#panel[data-size=s][data-shape=narrow]{max-width:700px}
+/* strip: a slim bar along the top edge during the touch check and the throw test, so nearly
+   the whole wall stays free for the marks (which are drawn on top of it) */
+#panel[data-size=strip]{width:2000px;max-width:none;min-width:0;border-radius:0;border-width:0 0 2px;padding:10px 46px 12px;background:rgba(4,8,26,.7);text-align:left}
+#panel[data-size=strip] .row{justify-content:space-between;gap:40px}
+#panel[data-size=strip] #kicker{float:left;font-size:24px;margin:17px 30px 0 0}
+#panel[data-size=strip] #title{font-size:46px;margin-top:0;white-space:nowrap}
+#panel[data-size=strip] #sub{clear:left;font-size:28px;margin-top:2px}
+#panel[data-size=strip] #sub div{display:inline}
+#panel[data-size=strip] #sub div+div{margin-left:18px}
+#panel[data-size=strip] #big{font-size:104px;margin:0}
+#panel[data-size=strip] #big small{font-size:36px}
 
 /* ---------- small notice along the bottom ---------- */
-#notice{position:absolute;z-index:4;left:50%;bottom:14px;transform:translateX(-50%);max-width:1800px;padding:10px 26px;border-radius:999px;font-size:26px;background:rgba(60,34,0,.92);color:#ffd9a0;border:2px solid var(--warn);white-space:nowrap}
+#notice{position:absolute;z-index:4;left:24px;bottom:14px;max-width:1800px;padding:10px 26px;border-radius:999px;font-size:26px;background:rgba(60,34,0,.92);color:#ffd9a0;border:2px solid var(--warn);white-space:nowrap}
 
 /* ---------- drawing on the stage ---------- */
 #art text{font-family:Manrope,system-ui,sans-serif;font-weight:700}
@@ -66,7 +80,7 @@ body{color:var(--ink);font:600 34px/1.3 Manrope,system-ui,sans-serif;cursor:none
 <div id="stage">
   <canvas id="sky" width="2000" height="800"></canvas>
   <div id="edge"></div>
-  <div id="panel" data-pos="middle" role="status" aria-live="polite">
+  <div id="panel" role="status" aria-live="polite">
     <div class="row">
       <div>
         <div id="kicker"></div>
@@ -78,7 +92,7 @@ body{color:var(--ink);font:600 34px/1.3 Manrope,system-ui,sans-serif;cursor:none
     </div>
   </div>
   <svg id="art" viewBox="0 0 2000 800" aria-hidden="true">
-    <g id="gTargets"></g><g id="gMarks"></g><g id="gLive"></g>
+    <g id="gSensor"></g><g id="gTargets"></g><g id="gMarks"></g><g id="gLive"></g>
   </svg>
   <div id="notice" hidden></div>
 </div>
@@ -91,6 +105,8 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 // ?stay=1 is for looking at this page on another screen: it then neither follows the wall
 // back to the game nor reports its window size as the wall's.
 const STAY = new URLSearchParams(location.search).get('stay') === '1';
+// On the wall the game shows this page in a frame over itself and takes it away again.
+const FRAMED = window.parent !== window;
 
 /* ---------- stage scaling: identical to the game's fit() ---------- */
 const stage = $('#stage');
@@ -102,18 +118,32 @@ function cmd(body) {
   return fetch('/api/lidar/cmd', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     .then((r) => r.json()).catch(() => null);
 }
-// The server compares this with the size the game runs at: a calibration made in a
-// different window size puts every hit in the wrong place.
+// The server keeps this size with the calibration and compares it with the size the game
+// runs at: a calibration made in a different window size puts every hit in the wrong place.
 function reportSize() { if (!STAY) cmd({ cmd: 'viewport', page: 'calibrate', w: innerWidth, h: innerHeight, dpr: window.devicePixelRatio || 1 }); }
 let rz = 0;
 addEventListener('resize', () => { fit(); clearTimeout(rz); rz = setTimeout(() => { reportSize(); render(); }, 200); });
 fit();
 
-/* ---------- night sky, drawn once; a faint 1 m grid is added for the touch and throw checks ---------- */
-let skyGrid = null;
-function drawSky(grid) {
-  if (grid === skyGrid) return;
-  skyGrid = grid;
+/* ---------- what the server has told us ---------- */
+let st = null;            // topic lidar: status
+let cal = null;           // topic lidar.cal: calibration session
+let live = null;          // topic lidar.live: what is in the plane (touch check)
+let stored = {};          // saved calibration per sensor, from GET /api/lidar/state
+let stAt = 0, liveAt = 0; // when they arrived
+let linkUp = false, linkLostAt = performance.now();
+let wallWidth = 5, backgroundSeconds = 3;   // the real values come with the state
+let marks = [];           // hits shown on the wall: { u, v, n, mode }
+let lastQuietRunning = false, sawQuietEnd = false;
+const pxPerM = () => SW / wallWidth;        // the stage is 2000 px across the real wall width
+
+/* ---------- night sky, drawn once per screen ---------- */
+// grid: faint 1 m lines for the touch and throw checks; shade: wall cells the sensor cannot watch
+let skyKey = null;
+function drawSky(grid, shade) {
+  const key = grid + '|' + (shade ? shade.cells : '');
+  if (key === skyKey) return;
+  skyKey = key;
   const c = $('#sky').getContext('2d');
   c.clearRect(0, 0, SW, SH);
   let seed = 7;
@@ -123,8 +153,13 @@ function drawSky(grid) {
     c.fillStyle = `rgba(213,221,245,${0.12 + rnd() * 0.3})`;
     c.beginPath(); c.arc(x, y, r, 0, 6.3); c.fill();
   }
+  if (shade) {
+    const cw = SW / shade.cols, ch = SH / shade.rows;
+    c.fillStyle = 'rgba(255,122,136,.2)';
+    for (let i = 0; i < shade.cells.length; i++) if (shade.cells[i] === '0') c.fillRect((i % shade.cols) * cw, Math.floor(i / shade.cols) * ch, cw, ch);
+  }
   if (!grid) return;
-  const m = SW / wallWidth;                 // stage px per metre
+  const m = SW / grid;                      // stage px per metre
   c.strokeStyle = 'rgba(246,201,91,.13)'; c.lineWidth = 2;
   c.beginPath();
   for (let x = m; x < SW - 1; x += m) { c.moveTo(Math.round(x), 0); c.lineTo(Math.round(x), SH); }
@@ -132,22 +167,13 @@ function drawSky(grid) {
   c.stroke();
 }
 
-/* ---------- what the server has told us ---------- */
-let st = null;            // topic lidar: status
-let cal = null;           // topic lidar.cal: calibration session
-let live = null;          // topic lidar.live: what is in the plane (touch check)
-let stAt = 0, liveAt = 0; // when they arrived
-let linkUp = false, linkLostAt = performance.now();
-let wallWidth = 10, backgroundSeconds = 3;
-let marks = [];           // hits shown on the wall: { u, v, n, mode }
-let lastQuietRunning = false, sawQuietEnd = false;
-
 function loadState() {
   fetch('/api/lidar/state').then((r) => r.json()).then((s) => {
-    if (s.settings) { wallWidth = s.settings.wallWidth || 10; backgroundSeconds = s.settings.backgroundSeconds || 3; }
+    if (s.settings) { wallWidth = s.settings.wallWidth || wallWidth; backgroundSeconds = s.settings.backgroundSeconds || 3; }
+    stored = s.calibration || {};
     if (!st) { st = s.status; stAt = performance.now(); }
     if (!cal) cal = s.cal;
-    skyGrid = null;
+    skyKey = null; placed.key = null; shown.where = null;
     render();
   }).catch(() => {});
 }
@@ -159,20 +185,22 @@ function connect() {
   es.onmessage = (e) => {
     let m; try { m = JSON.parse(e.data); } catch (x) { return; }
     if (!m || !m.d) return;
-    if (m.t === 'lidar') { st = m.d; stAt = performance.now(); onStatus(); render(); }
-    else if (m.t === 'lidar.cal') { const id = cal && cal.id; cal = m.d; if (cal.active && cal.id !== id) loadState(); render(); }
+    if (m.t === 'lidar') { const was = st; st = m.d; stAt = performance.now(); onStatus(was); render(); }
+    else if (m.t === 'lidar.cal') { const was = cal; cal = m.d; if ((cal.active && (!was || cal.id !== was.id)) || (was && was.active && !cal.active)) loadState(); render(); }
     else if (m.t === 'lidar.live') { live = m.d; liveAt = performance.now(); drawLive(); }
     else if (m.t === 'lidar.hit') onHit(m.d);
-    else if (m.t === 'nav') { if (m.d.to === 'game' && !STAY) location.href = '/'; }
+    // Back to the game: in the game's frame the game removes this page; on its own it leaves.
+    else if (m.t === 'nav') { if (m.d.to === 'game' && !STAY && !FRAMED) location.href = '/'; }
   };
 }
 
-function onStatus() {
+function onStatus(was) {
   // A new throw test or quiet check starts with a clean wall.
   if (st.mode === 'test' && st.test.hits === 0 && marks.some((k) => k.mode === 'test')) { marks = marks.filter((k) => k.mode !== 'test'); drawMarks(); }
   if (st.quiet.running && !lastQuietRunning) { marks = marks.filter((k) => k.mode !== 'quiet'); sawQuietEnd = false; drawMarks(); }
   if (!st.quiet.running && lastQuietRunning) sawQuietEnd = true;
   lastQuietRunning = st.quiet.running;
+  if (was && was.mode !== st.mode && (st.mode === 'verify' || st.mode === 'test')) loadState();   // the watched area may have changed
 }
 
 function onHit(h) {
@@ -181,6 +209,7 @@ function onHit(h) {
   marks.push({ u: h.u, v: h.v, n: h.count, mode: h.mode });
   if (marks.length > 300) marks.shift();
   drawMarks();
+  if (h.mode === 'quiet') render();       // the message panel moves off the new mark
 }
 
 /* ---------- which screen ---------- */
@@ -209,23 +238,18 @@ const when = (iso) => { try { return new Date(iso).toLocaleString([], { day: 'nu
 const cm = (v) => (v === null || v === undefined ? '' : (v < 10 ? v.toFixed(1) : Math.round(v)) + ' cm');
 const resTone = (v) => (v === null || v === undefined ? 'dim' : v <= 3.5 ? 'ok' : v <= 6 ? 'warn' : 'bad');
 const TONE = { ok: 'var(--ok)', warn: 'var(--warn)', bad: 'var(--bad)', dim: 'var(--dim)' };
-
-// Put the message panel where it is farthest from the targets, so it never covers one.
-function panelPlace(targets) {
-  const boxes = { top: [400, 30, 1600, 330], middle: [400, 250, 1600, 550], bottom: [400, 470, 1600, 770] };
-  let best = 'top', bestD = -1;
-  for (const k of Object.keys(boxes)) {
-    const [x0, y0, x1, y1] = boxes[k];
-    let d = 1e9;
-    for (const t of targets) d = Math.min(d, Math.hypot(Math.max(x0 - t.u, 0, t.u - x1), Math.max(y0 - t.v, 0, t.v - y1)));
-    if (d > bestD + 1) { bestD = d; best = k; }
-  }
-  return best;
+// The server's checks of a calibration, in plain words where its own text is technical.
+function plainCheck(c, f) {
+  if (c.id === 'points') return f.n + (f.n === 1 ? ' target used' : ' targets used');
+  if (c.id === 'rms') return (c.level === 'green' ? 'The targets fit together well' : 'The targets do not fit together well') + ': average error ' + cm(f.rmsCm);
+  if (c.id === 'worst') return 'Largest error to expect anywhere on the wall: about ' + cm(f.worstCm);
+  return c.text;
 }
+const storedFit = () => { for (const id of Object.keys(stored)) if (stored[id] && stored[id].fit) return stored[id]; return null; };
 
 /* ---------- the message panel ---------- */
 function view(name) {
-  const v = { pos: 'middle', tone: '', kicker: '', title: '', sub: [], big: null, bar: null, grid: false };
+  const v = { size: '', tone: '', kicker: '', title: '', sub: [], big: null, bar: null, grid: false, shade: null, avoid: null };
   const probe = cal && cal.probe && cal.probe.type === 'hand' ? 'your fist' : 'the ball';
   const targets = cal && cal.targets ? cal.targets : [];
   if (name === 'wait') { v.title = 'Connecting to the sensor'; }
@@ -241,46 +265,53 @@ function view(name) {
     v.kicker = 'Step 1 · The empty wall';
     if (name === 'clear') {
       v.title = 'Step away from the wall'; v.big = String(Math.max(1, Math.ceil(left || 0)));
-      v.sub.push('Nothing may touch the wall.', 'Pick up balls lying against it.');
+      v.sub.push('Nothing may touch the wall.', 'Take away balls lying against it.');
     } else {
       v.title = 'Measuring the empty wall'; v.bar = 1 - Math.min(1, (left || 0) / backgroundSeconds);
       v.sub.push('Stay clear for a moment.');
     }
   } else if (name === 'target' || name === 'lift') {
     const n = targets.length, i = cal.index;
-    v.pos = panelPlace(targets);
+    v.size = 's'; v.avoid = targetBoxes(name);
     v.kicker = `Step 2 · Target ${i + 1} of ${n}`;
     if (name === 'target') {
       v.title = cal.progress > 0 ? 'Hold still' : `Press ${probe} on the ring`;
-      v.sub.push(cal.progress > 0 ? 'Keep it there until the ring is full.' : `Centre ${probe} on the small cross and hold still.`);
-      if (cal.hint && HINTS[cal.hint]) { v.sub.push(`<span class="warn">${HINTS[cal.hint]}</span>`); }
+      v.sub.push(cal.hint && HINTS[cal.hint] ? `<span class="warn">${HINTS[cal.hint]}</span>` : cal.progress > 0 ? 'Keep it there until the ring is full.' : `Centre ${probe} on the cross and hold still.`);
     } else {
       v.tone = 'ok'; v.title = 'Got it';
       v.sub.push(cal.hint === 'remove-probe' ? `<span class="warn">Take ${probe} off the wall to go on</span>` : `Take ${probe} off the wall.`);
     }
   } else if (name === 'review') {
     const f = cal.fit;
-    v.pos = panelPlace(targets);
+    v.size = 's'; v.avoid = targetBoxes(name);
     v.kicker = 'Step 3 · Result';
     if (!f || !f.ok) {
       v.tone = 'bad'; v.title = 'Not enough targets';
       v.sub.push('At least 2 targets are needed, 4 or more is better.', 'Redo targets or cancel on the phone.');
     } else {
       const redo = targets.filter((t) => t.flagged).map((t) => t.index + 1);
-      if (f.level === 'green') { v.tone = 'ok'; v.title = 'Calibration looks good'; }
+      if (f.level === 'green') { v.tone = 'ok'; v.title = 'Pass: calibration is good'; }
       else if (f.level === 'amber') { v.tone = 'warn'; v.title = 'Usable, with a remark'; }
       else { v.tone = 'bad'; v.title = redo.length ? 'Redo target ' + redo.join(' and ') : 'Not good enough yet'; }
       v.sub.push(`Average error <b>${cm(f.rmsCm)}</b> · wall measures <b>${f.widthM.toFixed(2)} m</b> wide · <b>${f.n}</b> targets`);
-      for (const c of f.checks.filter((k) => k.level !== 'green').slice(0, 2)) v.sub.push(`<span class="${c.level === 'red' ? 'bad' : 'warn'}">${esc(c.text)}</span>`);
-      v.sub.push(`<span class="dim">${f.level === 'red' ? 'Redo the marked targets on the phone, or cancel.' : 'Accept on the phone, or redo a target.'}</span>`);
+      // One more line only, so the panel fits between the rows of targets: the remark that
+      // matters most (red before amber), or what to do next. The phone lists everything.
+      const remark = redo.length ? null : f.checks.filter((k) => k.level !== 'green').sort((a, b) => (a.level === 'red' ? 0 : 1) - (b.level === 'red' ? 0 : 1))[0];
+      if (remark) v.sub.push(`<span class="${remark.level === 'red' ? 'bad' : 'warn'}">${esc(plainCheck(remark, f))}</span>`);
+      else v.sub.push(`<span class="dim">${redo.length ? 'Redo ' + (redo.length > 1 ? 'them' : 'it') + ' from the phone, or cancel.' : 'Accept on the phone, or redo a target.'}</span>`);
+      const p = f.sensor;                                 // keep off the arrow that shows the sensor
+      if (p && isFinite(p.u) && isFinite(p.v)) { const u = Math.max(70, Math.min(SW - 70, p.u)); v.avoid.push(p.v <= 0 ? [u - 70, 0, u + 70, 96, 1] : [u - 70, SH - 96, u + 70, SH, 1]); }
     }
   } else if (name === 'verify') {
-    v.pos = 'strip'; v.grid = true;
+    const c = storedFit();
+    v.size = 'strip'; v.grid = true;
+    if (c && c.coverage && c.coverage.cells && c.coverage.cells.indexOf('0') >= 0) v.shade = c.coverage;
     v.kicker = 'Step 4 · Check by touch';
-    v.title = 'Touch the wall with the ball';
-    v.sub.push('The gold mark should sit right under the ball. Try far left and far right.');
+    v.title = 'Hold the ball on the wall';
+    v.sub.push('The gold mark should sit right under the ball. Try the corners and the middle.');
+    if (v.shade) v.sub.push('<span class="warn">Red areas: the sensor cannot see the wall there.</span>');
   } else if (name === 'test') {
-    v.pos = 'strip'; v.grid = true;
+    v.size = 'strip'; v.grid = true;
     v.kicker = 'Step 5 · Throw test';
     v.title = 'Throw balls at the wall';
     v.big = st.test.hits + '<small>' + (st.test.hits === 1 ? 'hit' : 'hits') + '</small>';
@@ -293,6 +324,7 @@ function view(name) {
     v.title = 'Keep away from the wall';
     v.big = String(Math.ceil(st.quiet.remaining || 0)) + '<small>s</small>';
     v.sub.push(st.quiet.hits ? `<span class="bad">False hits so far: ${st.quiet.hits}</span>` : 'The sensor must see nothing. False hits so far: 0');
+    v.avoid = quietBoxes();
   } else {
     // Nothing is running. Say what was last done and what state the sensor is in.
     const last = cal.last, q = st.quiet.result, fitNow = (st.sensors.find((s) => s.fit) || {}).fit;
@@ -303,7 +335,7 @@ function view(name) {
       if (last.reason && last.result === 'failed') v.sub.push(esc(last.reason));
       v.sub.push(st.calibrated ? 'The earlier calibration is still in use.' : 'Nothing was saved.');
     } else if (q && (sawQuietEnd || recent(q.finishedAt, 600))) {
-      v.kicker = 'Step 6 · Quiet check';
+      v.kicker = 'Step 6 · Quiet check'; v.quiet = true; v.avoid = quietBoxes();
       if (q.pass) { v.tone = 'ok'; v.title = 'Quiet check passed'; v.sub.push(`No false hits in ${Math.round(q.seconds)} seconds.`); }
       else { v.tone = 'bad'; v.title = q.hits + (q.hits === 1 ? ' false hit' : ' false hits'); v.sub.push(`In ${Math.round(q.seconds)} seconds with nobody at the wall. The red marks show where.`); }
       v.sub.push('<span class="dim">Go back to the game from the phone.</span>');
@@ -314,46 +346,111 @@ function view(name) {
       v.tone = 'ok'; v.kicker = 'Ball sensor'; v.title = 'Sensor ready';
       if (fitNow) v.sub.push(`Calibrated ${when(fitNow.acceptedAt)} · average error ${cm(fitNow.rmsCm)}`);
       if (st.test.thrown) v.sub.push(`Last throw test: ${st.test.hits} seen of ${st.test.thrown} thrown (${st.test.pct}%)`);
-      if (st.obstructions.length) v.sub.push('<span class="warn">Something is touching the wall</span>');
+      if (st.obstructions.some((o) => !o.absorbed)) v.sub.push('<span class="warn">Something is touching the wall</span>');
       v.sub.push('<span class="dim">Go back to the game from the phone.</span>');
     }
   }
   return v;
 }
 
+/* ---------- where the panel goes ---------- */
+// Boxes [x0, y0, x1, y1, weight] the panel must keep off: the current target with its
+// ring and words, and every other target with its number (and, in the result, its error).
+function ringSize() {
+  const pr = Math.max(8, (cal.probe ? cal.probe.diameter : 0.15) * pxPerM() / 2);   // the ball drawn at its real size
+  return { pr, R: Math.max(66, pr + 28) };
+}
+const sideOf = (t) => (t.u < SW / 2 ? 1 : -1);          // words go on the side with more room
+function targetBoxes(name) {
+  const out = [], { R } = ringSize();
+  for (const t of cal.targets) {
+    const s = sideOf(t);
+    if (t.index === cal.index && name !== 'review') {
+      out.push([t.u - R - 70, t.v - R - 70, t.u + R + 70, t.v + R + 70, 100]);
+      out.push([Math.min(t.u + s * (R + 30), t.u + s * (R + 330)), t.v - 80, Math.max(t.u + s * (R + 30), t.u + s * (R + 330)), t.v + 64, 100]);
+    } else {
+      out.push([t.u - 34, t.v - 34, t.u + 34, t.v + 34, 3]);
+      if (name === 'review') out.push([Math.min(t.u + s * 40, t.u + s * 250), t.v - 26, Math.max(t.u + s * 40, t.u + s * 250), t.v + 26, 3]);
+    }
+  }
+  return out;
+}
+// The red marks of a quiet check: the panel must not sit on what it tells the technician to look at.
+function quietBoxes() {
+  const out = [];
+  for (const k of marks) if (k.mode === 'quiet') out.push([k.u - 40, k.v - 56, k.u + 76, k.v + 40, 5]);
+  return out.length ? out.slice(-60) : null;
+}
+const placed = { key: null, x: SW / 2, y: SH / 2, shape: 'wide' };
+function place(panel, v, key) {
+  let x = SW / 2, y = SH / 2, shape = 'wide';
+  if (v.size === 'strip') { x = 0; y = -1; }            // a bar along the top edge
+  else if (v.avoid && v.avoid.length) {
+    if (placed.key === key) return;                     // decided already for this target
+    let best = -1e9;
+    for (const sh of ['wide', 'narrow']) {
+      panel.dataset.shape = sh;
+      const w = panel.offsetWidth + 36, h = panel.offsetHeight + 28;
+      if (sh === 'narrow' && w > 800) continue;
+      for (let cy = h / 2 + 6; cy <= SH - h / 2 - 6; cy += 10) {
+        for (let cx = w / 2 + 6; cx <= SW - w / 2 - 6; cx += 20) {
+          let gap = 160, cost = 0;
+          for (const o of v.avoid) {
+            const dx = Math.max(o[0] - (cx + w / 2), (cx - w / 2) - o[2], 0), dy = Math.max(o[1] - (cy + h / 2), (cy - h / 2) - o[3], 0);
+            if (!dx && !dy) cost += o[4]; else gap = Math.min(gap, Math.hypot(dx, dy));
+          }
+          // free of everything first, then roomy, then near the top middle where one looks first
+          const score = -cost * 1000 + gap - Math.abs(cx - SW / 2) * 0.03 - cy * 0.02 - (sh === 'narrow' ? 40 : 0);
+          if (score > best) { best = score; x = cx; y = cy; shape = sh; }
+        }
+      }
+    }
+  }
+  placed.key = key; placed.x = x; placed.y = y; placed.shape = shape;
+  panel.dataset.shape = shape;
+  panel.style.left = Math.round(x) + 'px';
+  panel.style.top = y < 0 ? '0' : Math.round(y) + 'px';
+  panel.style.transform = y < 0 ? 'none' : 'translate(-50%,-50%)';
+}
+
 let shown = {};
 function put(key, value, apply) { if (shown[key] !== value) { shown[key] = value; apply(value); } }
+let quietView = false;
 
 function render() {
   const name = screenName();
   const v = view(name);
+  quietView = !!v.quiet;
   const panel = $('#panel');
-  put('pos', v.pos, (x) => panel.dataset.pos = x);
+  put('size', v.size, (x) => panel.dataset.size = x);
   put('tone', v.tone, (x) => panel.dataset.tone = x);
   put('kicker', v.kicker, (x) => { $('#kicker').textContent = x; $('#kicker').hidden = !x; });
   put('title', v.title, (x) => $('#title').textContent = x);
   put('sub', v.sub.map((s) => '<div>' + s + '</div>').join(''), (x) => $('#sub').innerHTML = x);
   put('big', v.big, (x) => { $('#big').hidden = x === null; $('#big').innerHTML = x === null ? '' : x; });
   put('bar', v.bar === null ? null : Math.round(v.bar * 100), (x) => { $('#bar').hidden = x === null; $('#bar').firstElementChild.style.width = (x || 0) + '%'; });
-  drawSky(v.grid ? wallWidth : 0);
+  // The place is chosen once per target, so the panel does not jump while the ring fills.
+  const where = name + '|' + (cal && cal.active ? cal.index + '|' + cal.targets.map((t) => t.state + (t.flagged ? '!' : '')).join('') : '') + '|' + wallWidth + '|' + (v.avoid && (name === 'quiet' || v.quiet) ? v.avoid.length : '');
+  if (shown.where !== where || !v.avoid) { shown.where = where; place(panel, v, where); }
+  drawSky(v.grid ? wallWidth : 0, v.shade);
   drawTargets(name);
-  put('marks', name, () => drawMarks());
+  drawSensor(name);
+  put('marks', name + quietView, () => drawMarks());
   if (name !== 'verify') put('live', '', () => $('#gLive').innerHTML = '');
   notice(name);
 }
 
 /* ---------- targets ---------- */
 function disc(t, o) {
-  // A numbered disc: outline = still to do, green = captured, struck through = skipped.
+  // A numbered disc: outline = still to do, green = captured, dashed = skipped.
   const r = 26, done = t.state === 'done', skipped = t.state === 'skipped';
   const col = o.col || (done ? 'var(--ok)' : skipped ? 'var(--dim)' : 'var(--soft)');
   let s = `<g transform="translate(${t.u},${t.v})" opacity="${o.opacity || 1}">`;
   s += `<circle r="${r}" fill="${done ? col : 'rgba(4,8,26,.85)'}" stroke="${col}" stroke-width="4"${skipped ? ' stroke-dasharray="7 7"' : ''}/>`;
   s += `<text class="num" y="10" text-anchor="middle" font-size="28" fill="${done ? '#06240f' : col}">${t.index + 1}</text>`;
-  if (skipped) s += `<path d="M-20 20L20 -20" stroke="${col}" stroke-width="4"/>`;
   if (o.label) {
-    const side = t.u < SW / 2 ? 1 : -1;
-    s += `<text x="${side * 44}" y="12" text-anchor="${side > 0 ? 'start' : 'end'}" font-size="34" fill="${o.labelCol || col}">${esc(o.label)}</text>`;
+    const side = sideOf(t);
+    s += `<text x="${side * (o.gap || 44)}" y="12" text-anchor="${side > 0 ? 'start' : 'end'}" font-size="34" fill="${o.labelCol || col}">${esc(o.label)}</text>`;
   }
   return s + '</g>';
 }
@@ -361,33 +458,32 @@ function disc(t, o) {
 function drawTargets(name) {
   const g = $('#gTargets');
   if (!cal || !cal.active || !['target', 'lift', 'review'].includes(name)) { put('targets', '', () => g.innerHTML = ''); shown.ring = null; return; }
-  const pxm = SW / wallWidth, pr = Math.max(8, cal.probe.diameter * pxm / 2);   // the probe drawn at its real size
-  const R = 66, C = 2 * Math.PI * R;
+  const { pr, R } = ringSize(), C = 2 * Math.PI * R;
   const sig = [name, cal.index, cal.hint, cal.progress > 0, pr, cal.targets.map((t) => t.state + (t.flagged ? '!' : '') + (name === 'review' ? t.residualCm : '')).join()].join('|');
   put('targets', sig, () => {
     let s = '';
     for (const t of cal.targets) {
-      const side = t.u < SW / 2 ? 1 : -1, anchor = side > 0 ? 'start' : 'end';
+      const side = sideOf(t), anchor = side > 0 ? 'start' : 'end';
       if (name === 'review') {
         if (t.state !== 'done') { s += disc(t, { label: t.state === 'skipped' ? 'skipped' : 'not done', opacity: 0.8 }); continue; }
         const tone = t.flagged ? 'bad' : resTone(t.residualCm);
         if (t.flagged) s += `<circle class="redo" cx="${t.u}" cy="${t.v}" r="46" fill="none" stroke="var(--bad)" stroke-width="6"/>`;
-        s += disc(t, { col: TONE[tone === 'dim' ? 'ok' : tone], label: (t.flagged ? 'REDO · ' : '') + (cm(t.residualCm) || 'captured') });
+        s += disc(t, { col: TONE[tone === 'dim' ? 'ok' : tone], gap: t.flagged ? 62 : 44, label: (t.flagged ? 'REDO · ' : '') + (cm(t.residualCm) || 'captured') });
       } else if (t.index === cal.index && name === 'target') {
         // The current target: a soft pulse to find it from far away, a ring that fills while
-        // the probe is held still, and the probe's own outline with a cross to centre it on.
-        s += `<circle class="halo" cx="${t.u}" cy="${t.v}" r="130" fill="rgba(246,201,91,.10)" stroke="rgba(246,201,91,.35)" stroke-width="2"/>`;
+        // the ball is held still, and the ball's own outline with a cross to centre it on.
+        s += `<circle class="halo" cx="${t.u}" cy="${t.v}" r="${R + 64}" fill="rgba(246,201,91,.10)" stroke="rgba(246,201,91,.35)" stroke-width="2"/>`;
         s += `<circle cx="${t.u}" cy="${t.v}" r="${R}" fill="rgba(4,8,26,.55)" stroke="rgba(255,255,255,.2)" stroke-width="12"/>`;
         s += `<circle id="ring" class="ring" cx="${t.u}" cy="${t.v}" r="${R}" fill="none" stroke="var(--gold)" stroke-width="12" stroke-linecap="round" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${C.toFixed(1)}" transform="rotate(-90 ${t.u} ${t.v})"/>`;
         s += `<circle cx="${t.u}" cy="${t.v}" r="${pr.toFixed(1)}" fill="none" stroke="var(--ink)" stroke-width="3"/>`;
-        s += `<path d="M${t.u - pr - 16} ${t.v}h${pr + 8}M${t.u + 8} ${t.v}h${pr + 8}M${t.u} ${t.v - pr - 16}v${pr + 8}M${t.u} ${t.v + 8}v${pr + 8}" stroke="var(--ink)" stroke-width="3"/>`;
-        s += `<text class="num" x="${t.u + side * 104}" y="${t.v + 6}" text-anchor="${anchor}" font-size="84" fill="var(--gold-hi)">${t.index + 1}</text>`;
+        s += `<path d="M${t.u - pr + 4} ${t.v}h${pr - 10}M${t.u + 6} ${t.v}h${pr - 10}M${t.u} ${t.v - pr + 4}v${pr - 10}M${t.u} ${t.v + 6}v${pr - 10}" stroke="var(--ink)" stroke-width="3"/>`;
+        s += `<text class="num" x="${t.u + side * (R + 38)}" y="${t.v + 6}" text-anchor="${anchor}" font-size="84" fill="var(--gold-hi)">${t.index + 1}</text>`;
         const local = cal.hint === 'two-objects' ? 'one thing only' : cal.hint === 'brace-the-probe' ? 'hold steadier' : cal.progress > 0 ? 'hold still' : 'press here';
-        s += `<text x="${t.u + side * 104}" y="${t.v + 48}" text-anchor="${anchor}" font-size="32" fill="${cal.hint ? 'var(--warn)' : 'var(--soft)'}">${local}</text>`;
+        s += `<text x="${t.u + side * (R + 38)}" y="${t.v + 48}" text-anchor="${anchor}" font-size="32" fill="${cal.hint ? 'var(--warn)' : 'var(--soft)'}">${local}</text>`;
       } else if (t.index === cal.index && name === 'lift') {
         s += `<circle cx="${t.u}" cy="${t.v}" r="${R}" fill="rgba(110,231,168,.16)" stroke="var(--ok)" stroke-width="12"/>`;
         s += `<path d="M${t.u - 26} ${t.v + 2}l18 18 34 -38" fill="none" stroke="var(--ok)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>`;
-        s += `<text x="${t.u + side * 100}" y="${t.v + 12}" text-anchor="${anchor}" font-size="36" fill="var(--ok)">captured · lift off</text>`;
+        s += `<text x="${t.u + side * (R + 34)}" y="${t.v + 12}" text-anchor="${anchor}" font-size="36" fill="var(--ok)">captured · lift off</text>`;
       } else {
         s += disc(t, { opacity: t.state === 'pending' ? 0.55 : 1 });
       }
@@ -399,13 +495,41 @@ function drawTargets(name) {
   if (name === 'target') {
     const ring = document.getElementById('ring');
     put('ring', cal.progress, (p) => { if (ring) ring.setAttribute('stroke-dashoffset', (C * (1 - p)).toFixed(1)); });
-    // Once a first fit exists the server says where it sees the probe: a small blue mark.
+    // Once a first fit exists the server says where it sees the ball: a small blue mark.
     const b = cal.blob;
     put('seen', b ? b.x + ',' + b.y : '', () => {
       const el = document.getElementById('seen');
       if (el) el.innerHTML = b ? `<circle cx="${b.x * SW}" cy="${b.y * SH}" r="9" fill="var(--see)"/><circle cx="${b.x * SW}" cy="${b.y * SH}" r="22" fill="none" stroke="var(--see)" stroke-width="3" opacity=".7"/>` : '';
     });
   }
+}
+
+/* ---------- where the calibration says the sensor is ---------- */
+// An arrow on the edge of the picture nearest to the sensor. If it does not point at the
+// real sensor, the calibration is wrong, whatever the numbers say.
+function drawSensor(name) {
+  let f = null;
+  if (name === 'review') f = cal.fit && cal.fit.ok ? cal.fit : null;
+  else if (name === 'verify' || name === 'test') { const c = storedFit(); f = c ? c.fit : null; }
+  const p = f && f.sensor && isFinite(f.sensor.u) && isFinite(f.sensor.v) ? f.sensor : null;
+  put('sensor', p ? name + Math.round(p.u) + ',' + Math.round(p.v) : '', () => {
+    if (!p) { $('#gSensor').innerHTML = ''; return; }
+    const u = Math.max(70, Math.min(SW - 70, p.u)), v = Math.max(0, Math.min(SH, p.v));
+    const below = p.v >= SH, above = p.v <= 0, left = p.u <= 0;
+    let s;
+    if (below || above) {
+      const y = below ? SH - 8 : 8, d = below ? -1 : 1;     // the arrow points out of the picture, at the sensor
+      s = `<path d="M${u - 22} ${y + d * 30}L${u} ${y}L${u + 22} ${y + d * 30}Z" fill="var(--see)"/>`;
+      s += `<text x="${u}" y="${below ? SH - 50 : 78}" text-anchor="middle" font-size="26" fill="var(--see)">sensor</text>`;
+    } else if (p.u <= 0 || p.u >= SW) {
+      const x = left ? 8 : SW - 8, d = left ? 1 : -1;
+      s = `<path d="M${x + d * 30} ${v - 22}L${x} ${v}L${x + d * 30} ${v + 22}Z" fill="var(--see)"/>`;
+      s += `<text x="${x + d * 42}" y="${v + 9}" text-anchor="${left ? 'start' : 'end'}" font-size="26" fill="var(--see)">sensor</text>`;
+    } else {
+      s = `<circle cx="${p.u}" cy="${p.v}" r="16" fill="none" stroke="var(--bad)" stroke-width="5"/><text x="${p.u}" y="${p.v + 52}" text-anchor="middle" font-size="26" fill="var(--bad)">sensor?</text>`;
+    }
+    $('#gSensor').innerHTML = s;
+  });
 }
 
 /* ---------- hits (throw test, quiet check) ---------- */
@@ -419,21 +543,26 @@ function burst(u, v, col) {
 }
 function drawMarks() {
   const name = screenName();
-  const mode = name === 'test' ? 'test' : (name === 'quiet' || (name === 'ready' && shown.title && /false hit/.test(shown.title))) ? 'quiet' : null;
+  const mode = name === 'test' ? 'test' : (name === 'quiet' || quietView) ? 'quiet' : null;
   let s = '';
   if (mode) {
-    for (const k of marks) {
-      if (k.mode !== mode) continue;
+    const mine = marks.filter((k) => k.mode === mode);
+    for (let i = 0; i < mine.length; i++) {
+      const k = mine[i];
       const col = mode === 'quiet' ? 'var(--bad)' : 'var(--gold)';
-      s += `<g transform="translate(${k.u},${k.v})"><circle r="24" fill="rgba(4,8,26,.6)" stroke="${col}" stroke-width="5"/><circle r="7" fill="${col}"/>`;
-      s += `<text x="32" y="-14" font-size="28" fill="${col}">${k.n}</text></g>`;
+      // Throw test: the last three marks stand out, older ones step back, so the ball just
+      // thrown is easy to find and the bar's text stays readable under old marks.
+      const old = mode === 'test' && i < mine.length - 3;
+      s += `<g transform="translate(${k.u},${k.v})"${old ? ' opacity=".5"' : ''}><circle r="24" fill="rgba(4,8,26,.6)" stroke="${col}" stroke-width="5"/><circle r="7" fill="${col}"/>`;
+      // dark outline: the number stays readable where a mark lands on the bar's text
+      s += `<text x="32" y="-14" font-size="28" fill="${col}" stroke="#04081a" stroke-width="7" paint-order="stroke">${k.n}</text></g>`;
     }
   }
   $('#gMarks').innerHTML = s;
 }
 
 /* ---------- touch check: a mark under whatever is in front of the wall ---------- */
-const KIND = { weak: 'seen by one beam only', small: 'too small for a ball', wide: 'too wide for a ball', strip: 'in the floor strip', outside: 'outside the wall' };
+const KIND = { weak: 'seen by one beam only', small: 'too small for a ball', wide: 'too wide for a ball', strip: 'in the ignored strip', outside: 'outside the picture', edge: 'an edge beside the wall, not a ball' };
 function drawLive() {
   if (screenName() !== 'verify' || !live) return;
   let s = '';
@@ -443,7 +572,7 @@ function drawLive() {
     s += `<g class="live" transform="translate(${u.toFixed(1)},${v.toFixed(1)})">`;
     s += `<circle r="52" fill="rgba(246,201,91,.08)" stroke="${col}" stroke-width="7"${ball ? '' : ' stroke-dasharray="14 10"'}/>`;
     s += `<path d="M-84 0h56M28 0h56M0 -84v56M0 28v56" stroke="${col}" stroke-width="5"/><circle r="7" fill="${col}"/>`;
-    if (!ball && KIND[b.kind]) s += `<text y="122" text-anchor="middle" font-size="30" fill="${col}">${KIND[b.kind]}</text>`;
+    if (!ball && KIND[b.kind]) s += `<text y="${v > SH - 150 ? -100 : 122}" text-anchor="middle" font-size="30" fill="${col}">${KIND[b.kind]}</text>`;
     s += '</g>';
   }
   shown.live = s;
@@ -456,7 +585,7 @@ function notice(name) {
   const game = st && st.wall && st.wall.game;
   if (STAY) text = 'Preview only: this is a copy of what the wall shows';
   else if (game && (Math.abs(game.w - innerWidth) > 2 || Math.abs(game.h - innerHeight) > 2) && name !== 'server-lost') {
-    text = `This page is ${innerWidth} × ${innerHeight} but the game ran at ${game.w} × ${game.h}: hits would land in the wrong place. Start the browser in kiosk mode.`;
+    text = `This page is ${innerWidth} × ${innerHeight} but the game runs at ${game.w} × ${game.h}: hits would land in the wrong place. Start the wall browser in kiosk mode.`;
   }
   put('notice', text, (x) => { $('#notice').hidden = !x; $('#notice').textContent = x; });
 }
@@ -468,6 +597,8 @@ setInterval(() => {
   if (live && performance.now() - liveAt > 600) { live = null; $('#gLive').innerHTML = ''; }
   render();
 }, 500);
+// The headline font changes the panel's size: choose its place again once it has arrived.
+try { document.fonts && document.fonts.ready.then(() => { shown.where = null; placed.key = null; render(); }); } catch (e) { /* older browser */ }
 </script>
 </body>
 </html>

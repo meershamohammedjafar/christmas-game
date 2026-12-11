@@ -98,12 +98,19 @@ const ball = (x, y, d) => ({ x, y, r: (d || 0.15) / 2 });
 test('settings: derived values follow the ball and the plane offset', () => {
   const s = resolve({});
   assert.equal(s.ballDiameter, 0.15);
-  assert.ok(Math.abs(s.bottomStrip - 0.20) < 1e-9);
+  // The venue wall hangs 0.4 m above the floor: no ignore strip unless one is asked for.
+  assert.equal(s.bottomStrip, 0);
+  assert.ok(Math.abs(resolve({ bottomStrip: null }).bottomStrip - 0.20) < 1e-9);
   assert.ok(Math.abs(s.mergeGate - 0.40) < 1e-9);
   assert.ok(Math.abs(resolve({ planeOffset: 0.05 }).mergeGate - 0.30) < 1e-9);
-  assert.ok(Math.abs(resolve({ ballDiameter: 0.2 }).bottomStrip - 0.25) < 1e-9);
+  assert.ok(Math.abs(resolve({ ballDiameter: 0.2, bottomStrip: null }).bottomStrip - 0.25) < 1e-9);
   assert.equal(resolve({ bottomStrip: 0, mergeGate: 0.5 }).bottomStrip, 0);
   assert.equal(resolve({ bottomStrip: 0, mergeGate: 0.5 }).mergeGate, 0.5);
+  // A ball must measure a quarter of its diameter across the beams, unless told otherwise.
+  assert.ok(Math.abs(s.minWidth - 0.0375) < 1e-9);
+  assert.ok(Math.abs(resolve({ ballDiameter: 0.10 }).minWidth - 0.025) < 1e-9);
+  assert.equal(resolve({ minWidth: 0.06 }).minWidth, 0.06);
+  assert.equal(s.mergeWindow, 0.15);
 });
 
 test('background: learns the empty scene and keeps it quiet', () => {
@@ -240,6 +247,73 @@ test('background: a beam that straddles an edge is not foreground', () => {
   assert.equal(r.candidates.length, 0);
 });
 
+// A dark surface at the limit of the sensor's range (the black canopy over the venue's wall)
+// returns in some scans and not in others. Drop that share of the returns from a stretch of
+// azimuths.
+function thin(scan, az0, az1, keep, rnd) {
+  const idx = [];
+  for (let i = 0; i < scan.n; i++) if (scan.az[i] < az0 || scan.az[i] > az1 || rnd() < keep) idx.push(i);
+  const pickFrom = (arr) => arr.constructor.from(idx, (i) => arr[i]);
+  return Object.assign({}, scan, { n: idx.length, az: pickFrom(scan.az), dist: pickFrom(scan.dist), intensity: pickFrom(scan.intensity),
+    time: pickFrom(scan.time), x: pickFrom(scan.x), y: pickFrom(scan.y) });
+}
+
+test('background: a surface that returns only now and then is "weak", not an edge, and a ball in front of it is seen', () => {
+  const w = makeWorld();
+  const rnd = random(8);
+  // The floor line between X = 2 and X = 4 returns in 6 scans of 10.
+  const azOf = (X) => Math.round((Math.atan2(X - 5, 4.3) / DEG + 180) * 100);
+  const lo = azOf(2), hi = azOf(4);
+  const scans = [];
+  for (let i = 0; i < 94; i++) scans.push(thin(w.scan(i * PERIOD), lo, hi, 0.6, rnd));
+  const bg = Background.fromScans(scans);
+  let weak = 0, edge = 0;
+  for (let az = lo + 100; az <= hi - 100; az += 10) { weak += bg.weak[bg.cell(az)]; edge += bg.edge[bg.cell(az)]; }
+  assert.ok(weak > 0.9 * (hi - lo - 200) / 10, 'weak cells: ' + weak);
+  assert.equal(edge, 0, 'no range step, so no edge');
+  assert.ok(bg.summary().weakFraction > 0.05);
+  const det = new Detector({ background: bg, transform: w.transform() });
+  // The empty scene stays quiet whether those directions return or not.
+  let t = 10, fg = 0;
+  for (let i = 0; i < 300; i++) fg += det.process(thin(w.scan(t += PERIOD), lo, hi, 0.6, rnd)).fgCount;
+  assert.equal(fg, 0);
+  // A ball whose surface is 17 cm in front of that floor: seen, where the 20 cm edge margin
+  // would have hidden it.
+  w.circles = [ball(3, 3.95)];
+  const r = det.process(thin(w.scan(t += 1), lo, hi, 0.6, rnd));
+  assert.equal(r.candidates.length, 1);
+  assert.equal(r.candidates[0].kind, 'ball');
+  assert.ok(Math.hypot(r.candidates[0].X - 3, r.candidates[0].Y - 3.95) < 0.05);
+  // The same ball in front of a real edge (a bracket's end) still needs the large margin:
+  // see the test above. And weak directions are not used to judge a shake.
+  assert.ok(det.anchors > 0);
+  for (let az = lo + 100; az <= hi - 100; az += 10) assert.equal(det.anchor[bg.cell(az)], 0);
+});
+
+test('size rules: a ball caught with only a cap in the plane still counts, a speck does not', () => {
+  const w = makeWorld();
+  const det = w.detector();
+  const small = w.detector({ ballDiameter: 0.07 });
+  // At 1.25 m beams are 1 cm apart. A 15 cm ball that has just reached the plane shows a
+  // slice 5 cm across: more than a quarter of the ball.
+  w.circles = [ball(5, 1, 0.05)];
+  let c = det.process(w.scan(10)).candidates[0];
+  assert.equal(c.kind, 'ball');
+  assert.ok(c.core >= 4 && c.core <= 6 && c.width >= 0.0375, 'beams ' + c.core + ', width ' + c.width);
+  // Something 2.5 cm across is hit by two beams there, but it is not a quarter of a ball.
+  w.circles = [ball(5, 1, 0.025)];
+  c = det.process(w.scan(11)).candidates[0];
+  assert.equal(c.kind, 'small');
+  assert.ok(c.core >= 2 && c.width < 0.0375);
+  // Told that 7 cm balls are in play, the same thing is wide enough.
+  assert.equal(small.process(w.scan(12)).candidates[0].kind, 'ball');
+  // Far away two beams are a ball: at 6 m they are 5 cm apart.
+  w.circles = [ball(0.6, 3.6, 0.10)];
+  c = det.process(w.scan(13)).candidates[0];
+  assert.equal(c.kind, 'ball');
+  assert.ok(c.core >= 2 && c.core <= 3);
+});
+
 test('one scan is enough: a ball anywhere on the wall, near and far', () => {
   const w = makeWorld({ yaw: 3, mirror: true, sensorX: 5.3 });
   const det = w.detector();
@@ -341,8 +415,9 @@ test('the wall rectangle: nothing outside it is ever a candidate', () => {
 });
 
 test('bottom strip: a ball on the floor line is seen but never fires', () => {
+  // A wall that reaches the floor (bottomStrip: null = ball + 5 cm).
   const w = makeWorld();
-  const det = w.detector();
+  const det = w.detector({ bottomStrip: null });
   const merger = new HitMerger();
   let hits = 0, t = 10;
   // A ball rolling along the bottom edge, then bouncing up out of the strip.
@@ -406,6 +481,17 @@ test('merger: two balls apart are two hits; the same spot again after the window
   // ...but 0.1 s later it would have been the same ball.
   events = m.update([sighting(2, 1, 10.5)], 10.5);
   assert.equal(hitsOf(events).length, 0);
+});
+
+test('merger: the merge window is 0.15 s: a second ball at the same spot after that is a second hit', () => {
+  const m = new HitMerger();
+  assert.equal(hitsOf(m.update([sighting(4, 2, 10)], 10)).length, 1);
+  // Three scans later (the same ball still in the plane, or seen again on its way out): merged.
+  assert.equal(hitsOf(m.update([sighting(4.05, 2.02, 10.1)], 10.1)).length, 0);
+  // 0.2 s after that sighting, 10 cm away: another ball.
+  assert.equal(hitsOf(m.update([sighting(4.1, 2.0, 10.3)], 10.3)).length, 1);
+  assert.equal(m.counters.hits, 2);
+  assert.equal(m.counters.merged, 1);
 });
 
 test('merger: two sensors seeing one ball give one hit', () => {
@@ -630,6 +716,67 @@ test('guard: a shaken sensor produces no hits, and detection comes back', () => 
   assert.equal(r.disturbed, false);
   assert.equal(r.candidates.length, 1);
   assert.equal(det.disturbed, 9);
+});
+
+test('guard: the edge of something in the background, moved across a few beams by a knocked sensor, is not a ball', () => {
+  const w = makeWorld();
+  // A bracket 30 cm wide in front of the wall, 2 m from the sensor; the floor is 5 m behind it.
+  w.segments.push([3.0, 0.3, 3.3, 0.3]);
+  const det = w.detector();
+  const small = w.detector({ ballDiameter: 0.07 });
+  const bg = det.bg;
+  const azOf = (X, Y) => Math.round((Math.atan2(X - 5, Y + 0.25) / DEG + 180) * 100);
+  // Beside the bracket's ends the background knows of a nearer surface within 2 degrees;
+  // out in front of the open wall it does not.
+  // (the bracket is 2.07 m away at its left end and 1.79 m at its right end)
+  const beside = bg.wide[bg.cell(azOf(2.93, 0.3))];
+  assert.ok(beside > 1.79 && beside < 2.07, 'left of the bracket: ' + beside);
+  assert.equal(bg.wide[bg.cell(azOf(5, 3))], Infinity);
+  assert.equal(bg.wide[bg.cell(azOf(4.0, 0.3))], Infinity, '11 degrees from the bracket');
+
+  // The sensor turned by 1 to 1.9 degrees, either way: two to four beams now read the
+  // bracket where they used to pass it. Ball-sized at 2 m, but it is the bracket.
+  let t = 10;
+  for (const shift of [100, -100, 150, -150, 190, -190]) {
+    const r = det.process(w.scan(t += 1, { shift }));
+    const at = r.clusters.filter((c) => c.X > 2.6 && c.X < 3.7 && c.Y < 0.8);
+    assert.ok(at.length >= 1, 'shift ' + shift + ': the moved edge is foreground');
+    for (const c of at) {
+      assert.equal(c.kind, 'edge', 'shift ' + shift + ': ' + c.n + ' beams at ' + c.X.toFixed(2) + ', ' + c.Y.toFixed(2));
+      assert.ok(c.n <= 5 && c.shifted === c.n);
+    }
+    for (const c of r.candidates.concat(r.suppressed)) assert.ok(!(c.X > 2.6 && c.X < 3.7 && c.Y < 0.8), 'never a candidate');
+  }
+  // Point by point (the per-packet path) it is dropped just the same, at once.
+  det.startRevolution(48);
+  for (const p of w.beams(t += 1, { shift: 150 })) det.point(p.az, p.dist, 12, p.time);
+  det.endRevolution();
+  assert.equal(det.drain().filter((c) => c.kind === 'ball' && c.Y < 0.8).length, 0);
+
+  // (the shaken scans also tripped the scene-moved guard: let it settle)
+  for (let i = 0; i < 6; i++) det.process(w.scan(t += PERIOD));
+  // A ball in front of the bracket, nearer than it, is a ball.
+  w.circles = [ball(3.45, 0.12)];
+  let c = det.process(w.scan(t += 1)).candidates[0];
+  assert.equal(c.kind, 'ball');
+  assert.ok(Math.hypot(c.X - 3.45, c.Y - 0.12) < 0.05);
+  // So is a ball right beside the bracket's end and farther away than it, as long as it
+  // covers more beams than a moved edge could.
+  // (1.6 degrees to the left of the bracket's end as the sensor sees it, 2.4 m away)
+  w.circles = [ball(2.67, 0.32)];
+  c = det.process(w.scan(t += 1)).candidates[0];
+  assert.equal(c.kind, 'ball');
+  assert.ok(c.n >= 7, 'beams: ' + c.n);
+  // The price of the rule: a small ball in that same spot covers only a few beams, none of
+  // them nearer than the bracket next door, and is not seen. Half a metre along it is.
+  w.circles = [ball(2.72, 0.33, 0.07)];
+  let r = small.process(w.scan(t += 1));
+  assert.equal(r.candidates.length, 0);
+  assert.equal(r.clusters.filter((k) => k.kind === 'edge').length, 1);
+  w.circles = [ball(2.2, 0.32, 0.07)];
+  r = small.process(w.scan(t += 1));
+  assert.equal(r.candidates.length, 1);
+  assert.equal(r.candidates[0].kind, 'ball');
 });
 
 test('guard: a scene that stays different is a stale background, not an endless shake', () => {

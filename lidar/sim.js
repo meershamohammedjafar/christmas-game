@@ -204,8 +204,11 @@ let HIT_COS = 0;
 
 function raySphere(ox, oy, oz, dx, dy, dz, cx, cy, cz, R) {
   const lx = cx - ox, ly = cy - oy, lz = cz - oz;
+  const away2 = lx * lx + ly * ly + lz * lz;
+  // The ray starts inside the sphere (a ball pressed on the sensor): everything is covered.
+  if (away2 < R * R) { HIT_COS = 1; return 1e-4; }
   const along = lx * dx + ly * dy + lz * dz;              // to the point of closest approach
-  const half2 = R * R - (lx * lx + ly * ly + lz * lz - along * along);
+  const half2 = R * R - (away2 - along * along);
   if (half2 <= 0 || along <= 0) return Infinity;
   const half = Math.sqrt(half2);
   const t = along - half;
@@ -961,10 +964,16 @@ class Simulator {
   }
 
   // Remove moving objects: all of them, or those of one kind ('throw', 'hold', 'rest', 'walker').
-  clear(kind) {
+  // before: only those that started (for a throw: touched the wall) earlier than this time,
+  // as when staff collect the balls lying about but not the one in the air.
+  clear(kind, before) {
     const t = this.time;
     this.objects = this.objects.filter((obj) => {
       if (kind && obj.kind !== kind) return true;
+      if (before !== undefined) {
+        const since = obj.truth.tContact !== undefined ? obj.truth.tContact : obj.truth.tStart;
+        if (!(since < before)) return true;
+      }
       if (obj.truth.tEnd === null || obj.truth.tEnd === undefined || obj.truth.tEnd > t) obj.truth.tEnd = t;
       return false;
     });

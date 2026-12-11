@@ -44,14 +44,15 @@ const SETTINGS = {
   margin: [0.04, 0.01, 0.3],
   edgeMargin: [0.20, 0.02, 1],
   minPoints: [2, 1, 8, 'int'],
+  minWidth: [null, 0, 0.3, 'nullable'],
   singlePoint: ['confirm', 'off', 'fire'],
   singlePointRange: [4, 0, 30],
   minIntensity: [0, 0, 255, 'int'],
   edgeLeft: [0.03, -0.5, 0.5],
   edgeRight: [0.03, -0.5, 0.5],
   edgeTop: [0.03, -0.5, 0.5],
-  bottomStrip: [null, 0, 2, 'nullable'],
-  mergeWindow: [0.25, 0.05, 2],
+  bottomStrip: [0, 0, 2, 'nullable'],
+  mergeWindow: [0.15, 0.05, 2],
   mergeGate: [null, 0.05, 2, 'nullable'],
   obstructionAfter: [0.25, 0.1, 5],
   clearTime: [0.5, 0.1, 10],
@@ -1189,8 +1190,12 @@ class Bridge extends EventEmitter {
     if (this.sourceState.state === 'error') warn('source', 'Sensor input: ' + this.sourceState.error);
     if (this.lastError) warn(this.faults ? 'internal' : 'disk', this.lastError);
     const ball = this.settings.ballDiameter, offset = this.settings.planeOffset;
-    if (offset < 0.5 * ball || offset > 0.8 * ball) {
-      warn('plane-offset', 'The plane offset setting is ' + Math.round(offset * 100) + ' cm for a ' + Math.round(ball * 100) + ' cm ball. Fewest balls are missed with the scan plane about 0.65 ball diameters from the wall (' + Math.round(ball * 65) + ' cm).');
+    // Fewest balls are missed with the plane about 0.78 ball diameters out
+    // (docs/detection-study.md). From 0.87 on the ball barely reaches the plane and the rate
+    // falls off quickly; much closer in, fast balls spend too little time in it.
+    if (offset > 0.87 * ball || offset < 0.6 * ball) {
+      warn('plane-offset', 'The plane offset setting is ' + r1(offset * 100) + ' cm for a ' + r1(ball * 100) + ' cm ball. Fewest balls are missed with the scan plane about three quarters of a ball diameter from the wall (' + r1(ball * 78) + ' cm)' +
+        (offset > 0.87 * ball ? ': at this setting the ball barely reaches the plane.' : ': at this setting fast balls pass between two looks of the sensor more often.'));
     }
     const noData = !sensors.some((s) => s.online);
     const lat = this.latency.slice().sort((a, b) => a - b);

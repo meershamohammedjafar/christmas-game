@@ -2,7 +2,9 @@
 rem Christmas Star Challenge: one double-click start for the Windows wall PC.
 rem   start.bat                  server with the ball sensor, then Chrome (or Edge) full screen on the wall
 rem   start.bat nosensor         the same without the ball sensor
-rem   start.bat --replay f.pavo  any other server options are passed on as they are
+rem   start.bat --replay f.pavo  any other server options are passed on as they are, and they
+rem                              replace the default --lidar: to keep the sensor, include it,
+rem                              e.g. start.bat --lidar --lidar-port 2369
 rem Close the black server window to stop the game.
 setlocal
 cd /d "%~dp0"
@@ -65,7 +67,15 @@ goto collect
 :run
 title Christmas Star Challenge server - keep this window open
 node server.js%ARGS%
+rem Code 3: the port is taken (the game already runs in another window). Starting again would
+rem only fail again, so stop here and leave the message readable.
+if "%ERRORLEVEL%"=="3" goto portbusy
 echo.
 echo The server stopped. Starting it again in 3 seconds. Close this window to stop for good.
 timeout /t 3 /nobreak >nul
 goto run
+
+:portbusy
+echo This window is not needed. Press a key to close it.
+pause >nul
+exit /b 3

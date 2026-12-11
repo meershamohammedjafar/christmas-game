@@ -2,7 +2,7 @@
 <meta name="claude:search" content="An interactive Christmas ball-throwing game demo for a large wall screen. Golden stars drift across a snowy night sky; tap or click to throw a ball, and each star you hit bursts into gold sparks. Hit every star before the 30 second timer runs out and Santa opens a gift box to reveal the prize. Includes an operator panel and a phone remote view.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Manrope:wght@400;600;700&display=swap" rel="stylesheet">
+<link id="cscFonts" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Manrope:wght@400;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all';window.cscFontsIn&&cscFontsIn()">
 <style>
 /* VOICE occasion: a festive mall attraction, elegant rather than loud
    IDEA a gold-framed Christmas window: night sky, snowy village, gold stars you can break
@@ -1142,8 +1142,12 @@ for(const [k,sfx] of PK){
 addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('input,select,textarea'))return;const k=e.key.toLowerCase();
   if(k===' '||k==='enter'){e.preventDefault();startGame()}else if(k==='n'||k==='e')toIdle();else if(k==='o')togglePanel(!$('#panel').classList.contains('open'));else if(k==='m')$('#bSound').click();else if(k==='f')$('#bFull').click();else if(k==='escape')togglePanel(false)});
 let rz=0;addEventListener('resize',()=>{cancelAnimationFrame(rz);rz=requestAnimationFrame(()=>{resize();if(G.attract)G.attract.x=W/2})});
-// the canvas title and "+1" use Cinzel: redraw them once the web font has arrived
-try{document.fonts&&document.fonts.load('800 100px Cinzel').then(()=>{for(const k in TXT)delete TXT[k];buildTitle()}).catch(()=>{})}catch(e){}
+// the canvas title and "+1" use Cinzel: redraw them once the web font has arrived. The font stylesheet loads
+// without blocking the page (media=print until it has loaded), so this runs again when it arrives; if the
+// onload attribute is not allowed to run (a strict host), switch it on here after a few seconds.
+const cscFontsIn=()=>{try{document.fonts&&document.fonts.load('800 100px Cinzel').then(()=>{for(const k in TXT)delete TXT[k];buildTitle()}).catch(()=>{})}catch(e){}};
+window.cscFontsIn=cscFontsIn;cscFontsIn();
+setTimeout(()=>{const l=document.getElementById('cscFonts');if(l&&l.media==='print'){l.media='all';l.addEventListener('load',cscFontsIn);cscFontsIn()}},3000);
 resize();applyCfg(cfg);panelAssetsNote();refreshStats();toIdle();requestAnimationFrame(frame);
 }
 

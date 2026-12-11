@@ -198,8 +198,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:13px;color:var(--soft);
       <details>
         <summary>The wall screen</summary>
         <p>The sensor is calibrated for the picture exactly as the wall browser shows it. If the browser window later has another size (no longer full screen, a toolbar showing, another zoom), every hit lands beside the ball. This page then shows a red warning at the top.</p>
-        <p>So the wall PC must always start the browser the same way. Double-click <b>start.bat</b> in the game's folder on the wall PC: it starts the server and opens Chrome in kiosk mode, which is always full screen. By hand that is:</p>
-        <pre>chrome --kiosk --autoplay-policy=no-user-gesture-required http://localhost:<span id="kioskPort">8080</span></pre>
+        <p>So the wall PC must always start the browser the same way. Double-click <b>start.bat</b> in the game's folder on the wall PC: it starts the server and opens the wall browser (Edge, or Chrome where it is installed) in kiosk mode, which is always full screen, with sound allowed. To restart only the browser, press Alt+F4 on the wall and double-click start.bat again. On the wall PC, open only this page and the remote in other windows, never a second copy of the game (<span id="kioskPort">8080</span>) or of the set-up page.</p>
         <p class="dimtext">Put a shortcut to start.bat in the Windows Startup folder, and set the display to 2000 × 800. The set-up page appears on top of the game without leaving it, so the picture cannot change between calibrating and playing. If you change the display or the browser, calibrate again.</p>
       </details>
     </section>
@@ -654,7 +653,7 @@ function renderHealth() {
   alarm.hidden = !wl.changed;
   if (wl.changed) {
     alarm.children[0].textContent = 'The wall picture changed size: hits land in the wrong place';
-    alarm.children[1].textContent = `The sensor was calibrated with the picture at ${sz(wl.calibrated)}, now it is ${sz(wl.game)}. Put the wall browser back the way it was (full screen: start Chrome in kiosk mode, see "The wall screen" below), or calibrate again.`;
+    alarm.children[1].textContent = `The sensor was calibrated with the picture at ${sz(wl.calibrated)}, now it is ${sz(wl.game)}. Close the wall browser (Alt+F4) and start it again with start.bat, which opens it full screen (see "The wall screen" below), or calibrate again.`;
   }
 
   // Remarks from the server. The ones that this page already says in its own words are left out.

@@ -20,8 +20,9 @@ By hand:
 node server.js --lidar          # with the ball sensor (UDP port 2368)
 node server.js                  # without a sensor: clicks, taps and the remote's test throws
 node server.js --replay f.pavo  # the sensor replaced by a recording
-chrome --kiosk --autoplay-policy=no-user-gesture-required http://localhost:8080
 ```
+
+Start the wall browser with `start.bat` (kiosk mode, sound allowed, its own profile folder); see docs/SENSOR.md for the same by hand. On the wall PC, open only `/sensor` and `/remote` in other windows, never a second `http://localhost:8080` or `/calibrate`: every game page counts as the wall, and a calibration accepted while a second one is open can store the wrong picture size. Options given to `start.bat` other than `nosensor` replace its default `--lidar`, so include it (`start.bat --lidar --lidar-port 2369`).
 
 | Page | For | Address |
 | --- | --- | --- |

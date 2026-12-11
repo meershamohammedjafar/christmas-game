@@ -23,7 +23,8 @@ simulated sensor. It has **not** yet been run with the real sensor, the real wal
 
 Double-click **start.bat**. A small server window opens (minimised) and Edge opens full
 screen on the wall (Chrome if it is installed). Press Alt+F4 on the wall to close the browser;
-close the server window to stop the game. Do not start a second copy while one is running. The first time, Windows Firewall asks about Node.js: tick **Private and Public** and
+close the server window to stop the game. Do not start a second copy while one is running
+(if you do, its window says the port is already in use and stops; the first copy keeps working). The first time, Windows Firewall asks about Node.js: tick **Private and Public** and
 allow it. Without that the sensor data and the phone cannot reach the server.
 
 The black window prints the addresses for your phone:
@@ -31,10 +32,23 @@ The black window prints the addresses for your phone:
 - `http://<pc-address>:8080/remote`  the game remote (start game, next player, prizes, settings)
 - `http://<pc-address>:8080/sensor`  the ball sensor page (set-up and checks)
 
-By hand, instead of start.bat:
+The PC has several network ports, so it prints several addresses: try them one by one on the
+phone. If no phone can reach the PC, use `http://localhost:8080/sensor` and
+`http://localhost:8080/remote` in a normal browser window on the PC itself.
+
+**On the wall PC, open only `/sensor` and `/remote` in other windows.** Never open
+`http://localhost:8080` or `/calibrate` a second time: every game page counts as "the wall",
+and a calibration accepted while such a window is open can store that window's size, after
+which the sensor page shows a false "picture changed size" alarm. (To look at the set-up page
+by itself, use `http://localhost:8080/calibrate?stay=1`.) If that happened, close the extra
+window and do steps 1 to 3 again with only the wall browser open.
+
+Always start the wall browser with start.bat. By hand, it needs its own profile folder, or Edge
+hands the address to an Edge that is already running (even in the background) and the
+full-screen and sound options are lost:
 
     node server.js --lidar
-    start msedge --kiosk http://localhost:8080 --edge-kiosk-type=fullscreen --autoplay-policy=no-user-gesture-required
+    start "" msedge --kiosk http://localhost:8080 --edge-kiosk-type=fullscreen --autoplay-policy=no-user-gesture-required --no-first-run --user-data-dir="%LOCALAPPDATA%\ChristmasStarChallenge\browser"
 
 To run the game with no sensor at all (mouse and remote only): `node server.js`.
 
@@ -88,10 +102,11 @@ for your wall.
 | What you see | What to do |
 | --- | --- |
 | Sensor page says offline, 0 sweeps | PavoView or Python still open; firewall did not allow Node.js on this network; adapter address is not 192.168.10.67; cable. |
-| "Address already in use" in the black window | Another program holds the sensor port (2368) or the web port (8080). Close it, start again. |
+| Server window says "Port 8080 is already in use" | The game is already running in another window, or another program uses port 8080. Close it, start again. |
+| Sensor page lists "Sensor input: EADDRINUSE" (the server window says "cannot listen on UDP port 2368") | PavoView or a Python sensor tool holds the sensor port. Close it; the server keeps trying. |
 | Phone cannot open the pages | Run the two firewall lines in step 1.7. Check the phone's Wi-Fi address starts like the PC's (for example both `192.168.2.`). If the PC itself opens `http://<its address>:8080/remote` but the phone cannot, the Wi-Fi blocks devices from seeing each other: use a phone hotspot or your own router. Until then open `http://localhost:8080/sensor` and `/remote` on the PC. |
 | A target will not fill its ring | Hold the ball still and flat on the ring; check the ball size and plane distance in Settings; make sure nothing else is near the wall. |
-| Hits land beside the ball | Redo steps 2 and 3. If the sensor page shows a red "picture changed size" banner, put the wall browser back to full screen. |
+| Hits land beside the ball | Redo steps 2 and 3. If the sensor page shows a red "picture changed size" banner, close the wall browser (Alt+F4) and start it again with start.bat; if a second game window on the PC was open during step 3, close it and redo steps 1 to 3. |
 | Throws are missed | Note the percentage, ball size and how hard the throws were, and record 2 minutes. Larger, softer balls and the right plane distance help most. |
 | No sound on the wall | Start the wall browser with start.bat (it allows sound without a click), check Sound is on in the remote. |
 

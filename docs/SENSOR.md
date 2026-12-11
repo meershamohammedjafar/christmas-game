@@ -114,11 +114,13 @@ in the settings on the sensor page.
    Windows asks about Node.js on the first start, or run these once in a command prompt
    started as administrator:
 
-       netsh advfirewall firewall add rule name="Star Challenge sensor" dir=in action=allow protocol=UDP localport=2368
-       netsh advfirewall firewall add rule name="Star Challenge pages" dir=in action=allow protocol=TCP localport=8080
+       netsh advfirewall firewall delete rule name="Node.js JavaScript Runtime"
+       netsh advfirewall firewall add rule name="Christmas game (Node.js)" dir=in action=allow program="C:\Program Files\nodejs\node.exe" enable=yes profile=any
 
-   The first is for the sensor (`node.exe` receiving on UDP port 2368), the second for the
-   phones that open the remote and the sensor page.
+   The first line removes the block rules Windows creates for Node.js when its question was
+   dismissed or cancelled: a block rule wins over any allow rule, so without that line the
+   second changes nothing. The second lets `node.exe` receive the sensor (UDP port 2368) and
+   the phones that open the remote and the sensor page (TCP port 8080), on every network.
 4. **One program at a time.** Only one program can listen on port 2368. Close PavoView and
    the Python tools before starting the server.
 5. **Sensor settings.** Leave the sensor at 30 sweeps a second, the working mode on Normal.
@@ -134,10 +136,21 @@ On the wall PC, double-click `start.bat`. It starts the server with the sensor, 
 it, and opens Chrome, or Edge when Chrome is not installed, full screen (kiosk mode) on the game with sound allowed. Put a
 shortcut to it in the Windows Startup folder. The display must be set to 2000 x 800.
 
-By hand, the same is:
+Always start the wall browser with `start.bat`. By hand it takes a profile folder of its
+own, or the browser hands the address to a copy that is already running and the kiosk and
+sound options are lost (`chrome` and `msedge` are not known in a plain command prompt; give
+the full path, or use `start ""` as here):
 
     node server.js --lidar
-    chrome --kiosk --autoplay-policy=no-user-gesture-required http://localhost:8080
+    start "" msedge --kiosk http://localhost:8080 --edge-kiosk-type=fullscreen --autoplay-policy=no-user-gesture-required --no-first-run --user-data-dir="%LOCALAPPDATA%\ChristmasStarChallenge\browser"
+
+On the wall PC, open only `/sensor` and `/remote` in other windows, never a second
+`http://localhost:8080` or `/calibrate` (use `/calibrate?stay=1` to look at the set-up page):
+every game page counts as the wall, and a calibration accepted while a second one is open can
+store that window's size.
+
+Options other than `nosensor` replace start.bat's default `--lidar`, so include it:
+`start.bat --lidar --lidar-port 2369`.
 
 `node server.js --lidar 10.10.10.100` listens on that one network port only. Without
 `--lidar` the server runs as it did before there was a sensor.
@@ -220,7 +233,7 @@ star, a hand on that star starts one.
 | "Something is touching the wall" | A ball, a hand or an object is resting against the picture. Hits close to it are ignored until it is gone. |
 | "The area around the wall no longer looks the way it did" | Step 1 again. If it comes back, the sensor or its bracket is loose. |
 | The wall does not switch to the set-up page | The game is not open on the wall PC, or its browser lost the server: the sensor page shows this under "Wall screen". Restart with `start.bat`. |
-| No win music | Chrome was started without the sound option. Use `start.bat`. |
+| No win music | The wall browser was started without the sound option. Close it (Alt+F4) and start it again with `start.bat`. |
 | The burst feels late | The sensor page shows the server's own reaction time (a few thousandths of a second in the simulator). The rest is the browser and the LED processor: switch off any frame delay or image processing in the processor. |
 
 ## Recording real throws and replaying them
@@ -229,11 +242,15 @@ Real throws are the only real evidence. Record them from the first day.
 
 - On the sensor page, "Record for support" saves 30 seconds or 2 minutes of everything the
   sensor sends to `lidar-data/recordings/<date>-<time>-<sensor address>.pavo` on the wall PC
-  (about 8 MB a minute). Throw while it records, and note what was thrown.
+  (about 8 MB a minute). The address in the file name has underscores for dots, for example
+  `20261211-143000-192_168_10_67.pavo`. Throw while it records, and note what was thrown.
 - To replay, stop the server and start it on the file, under the address of the sensor that
   made it, so that its calibration and empty-wall measurement apply:
 
       node server.js --replay lidar-data/recordings/<file>.pavo --replay-as <sensor address>
+
+  Give the address with dots, as the sensor page shows it (`--replay-as 192.168.10.67`),
+  not with the underscores of the file name: otherwise no calibration matches.
 
   The recording runs in real time and repeats; add `--replay-once` to play it once. The
   hits go to the game and the sensor page exactly as live ones do.

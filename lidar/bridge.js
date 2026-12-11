@@ -75,7 +75,7 @@ const SETTINGS = {
 const NO_DATA_HINTS = [
   'Windows Firewall: allow node.exe on the sensor\'s network.',
   'Another program is using UDP port 2368 (PavoView, the Python tools): close it.',
-  'This PC\'s network card must have the address the sensor sends to (factory setting 10.10.10.100).',
+  'This PC\'s network port for the sensor must have the address the sensor sends to (the one set for it in PavoView; on a new sensor 10.10.10.100). Do not change an address that worked before.',
   'Vendor software may have left the sensor in passive mode: switch the sensor off and on.',
   'Wireshark shows 126-byte packets going to another port: set the destination port back to 2368 in PavoView.',
 ];
@@ -102,17 +102,51 @@ function checkSetting(key, value) {
   return { ok: true, value: v };
 }
 
-function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
+// { data } from a JSON file, data null when it is missing or unreadable. A leading byte order
+// mark (Notepad's "UTF-8 with BOM", PowerShell 5) is ignored.
+function parseFile(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { return { data: null, missing: e.code === 'ENOENT' }; }
+  try { return { data: JSON.parse(text.replace(/^﻿/, '')), missing: false }; } catch (e) { return { data: null, missing: false }; }
 }
 
-// Write through a temporary file so a crash never leaves half a calibration behind.
+// problems: an array that gets a line when the file exists but cannot be read, or when an
+// older copy (.tmp left by an interrupted save, .bak kept by the last save) had to be used.
+function readJson(file, problems) {
+  const main = parseFile(file);
+  if (main.data && typeof main.data === 'object') return main.data;
+  const name = path.basename(file);
+  for (const alt of [file + '.tmp', file + '.bak']) {
+    const r = parseFile(alt);
+    if (r.data && typeof r.data === 'object') {
+      if (problems) problems.push(name + (main.missing ? ' was missing' : ' could not be read') + ': the copy in ' + path.basename(alt) + ' was used instead. Check that it is the latest one.');
+      return r.data;
+    }
+  }
+  if (!main.missing && problems) problems.push(name + ' could not be read (damaged file?): it was ignored and the sensor started without it.');
+  return null;
+}
+
+// Write through a temporary file that is flushed to disk before it replaces the old one, so a
+// crash or a power cut never leaves half a calibration behind. The previous file is kept as .bak.
 function writeJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 1));
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, JSON.stringify(data, null, 1));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try { fs.copyFileSync(file, file + '.bak'); } catch (e) { /* no earlier file */ }
   fs.renameSync(tmp, file);
 }
+
+// Settings files written before SETTINGS_VERSION held every setting, defaults included, so an
+// old checkout's defaults stayed pinned. These were the defaults then that have changed since.
+const SETTINGS_VERSION = 2;
+const OLD_DEFAULTS = { wallWidth: 10, wallBottom: 0, bottomStrip: null, mergeWindow: 0.25 };
 
 const r3 = (v) => Math.round(v * 1000) / 1000;
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -120,6 +154,17 @@ const r1 = (v) => Math.round(v * 10) / 10;
 function median(list) {
   const s = list.slice().sort((a, b) => a - b);
   return s[s.length >> 1];
+}
+
+// Why a background capture failed, in words, from Bridge._finishCapture's results.
+function tooFewScans(results) {
+  const r = Object.values(results || {})[0];
+  if (!r || r.need === undefined) return 'The sensor sent too few scans for a background.';
+  if (r.stopped) return 'The sensor stopped sending during the background capture. Check its power and network cable, then start again.';
+  let text = 'The sensor sent too few complete scans for a background: ' + r.scans + ' in ' + r.seconds + ' s, ' + r.need + ' needed.';
+  if (r.scansPerS > 0 && r.scansPerS < 28) text += ' It turns at ' + r.scansPerS + ' Hz; set it to 30 Hz in PavoView.';
+  if (r.completeShare < 0.95) text += ' ' + Math.round((1 - r.completeShare) * 100) + '% of the scans arrive incomplete: packets are lost on the way. Check the network cable and close other programs.';
+  return text;
 }
 
 // Follows blobs from scan to scan during calibration and tells how long each has held still.
@@ -146,7 +191,9 @@ class Dwell {
         best.xs = [c.x]; best.ys = [c.y]; best.since = t; best.scans = 1; best.restarts++; best.spread = 0;
       } else {
         best.xs.push(c.x); best.ys.push(c.y);
-        if (best.xs.length > 90) { best.xs.shift(); best.ys.shift(); }
+        // Keep the last 90 positions; the scan count drops with them, so the share of scans
+        // that saw the probe (xs.length / scans) stays a share of the same window.
+        if (best.xs.length > 90) { best.xs.shift(); best.ys.shift(); best.scans--; }
         if (bd > best.spread) best.spread = bd;
       }
       best.mx = median(best.xs); best.my = median(best.ys);
@@ -177,17 +224,24 @@ class Bridge extends EventEmitter {
       recordings: path.join(this.dataDir, 'recordings'),
     };
 
+    this.fileProblems = [];
     this.settings = defaults();
-    const saved = readJson(this.files.settings);
+    this.settingsMigrated = [];
+    let oldSettings = false;
+    const saved = readJson(this.files.settings, this.fileProblems);
     if (saved && typeof saved === 'object') {
+      // A whole-object file from a checkout before the 5 m wall (no wallHeight yet): its
+      // untouched old defaults give way to today's.
+      const old = oldSettings = !saved.version && !('wallHeight' in saved) && Object.keys(OLD_DEFAULTS).every((k) => k in saved);
       for (const key of Object.keys(saved)) {
+        if (old && key in OLD_DEFAULTS && saved[key] === OLD_DEFAULTS[key]) { this.settingsMigrated.push(key); continue; }
         const c = checkSetting(key, saved[key]);
         if (c.ok) this.settings[key] = c.value;
       }
     }
-    const cal = readJson(this.files.calibration);
+    const cal = readJson(this.files.calibration, this.fileProblems);
     this.calibration = cal && cal.sensors && typeof cal.sensors === 'object' ? cal : { version: 1, sensors: {} };
-    const bgs = readJson(this.files.background);
+    const bgs = readJson(this.files.background, this.fileProblems);
     this.backgrounds = bgs && bgs.sensors && typeof bgs.sensors === 'object' ? bgs : { version: 1, sensors: {} };
 
     this.sensors = new Map();
@@ -199,6 +253,7 @@ class Bridge extends EventEmitter {
     this.stray = 0;                 // datagrams that were not PAVO packets
     this.faults = 0;                // exceptions caught while handling sensor data
     this.lastError = null;
+    if (oldSettings) this._saveSettings();
 
     this.capture = null;            // background capture in progress
     this.lastBackground = null;
@@ -276,6 +331,7 @@ class Bridge extends EventEmitter {
       // Port taken (PavoView still open?) or the bind address is not on this PC yet: say so
       // in the status and keep trying.
       this.sourceState = { state: 'error', error: (err.code || 'ERROR') + ': ' + err.message };
+      this.emit('source-error', err);
       try { sock.close(); } catch (e) { /* not open */ }
       if (this._sock === sock) this._sock = null;
       clearTimeout(this._retry);
@@ -529,7 +585,8 @@ class Bridge extends EventEmitter {
     this.hits.last = { x, y, at: Date.now() };
     this.latency.push(latencyMs);
     if (this.latency.length > 200) this.latency.shift();
-    if (this.mode === 'test') { this.test.hits++; this._testPct(); }
+    // A throw test that runs long is not a forgotten session: keep the idle timeout away.
+    if (this.mode === 'test') { this.test.hits++; this._testPct(); this.lastActivity = this.clock; }
     if (this.mode === 'quiet') this.quiet.hits++;
     this._send('lidar.hit', {
       id: e.id, x, y, u: r1(e.u), v: r1(e.v), mode: this.mode, sensor: e.sensor,
@@ -640,13 +697,18 @@ class Bridge extends EventEmitter {
     this.capture = null;
     const results = {};
     let good = 0;
-    // At least half the scans a healthy sensor sends in that time.
-    const need = Math.max(10, Math.floor(cap.seconds * 15));
+    // Only complete scans count (one lost packet drops a scan), so ask for a sixth of what a
+    // healthy 30 Hz sensor sends: enough for the statistics, and still reachable at 15 Hz with
+    // some packet loss, or at 30 Hz with 5 % of the packets lost.
+    const need = Math.max(10, Math.floor(cap.seconds * 5));
     for (const s of this.sensors.values()) {
       if (!s.cap) continue;
       const bg = s.cap;
       s.cap = null;
-      const sum = bg.finish(need);
+      // A sensor that stopped sending during the capture (cable pulled) gives no background,
+      // however many scans it sent before.
+      const sum = this._online(s) ? bg.finish(need) : { ok: false, scans: bg._cap ? bg._cap.scans : 0, stopped: true };
+      if (!sum.ok) Object.assign(sum, { need, seconds: cap.seconds, scansPerS: r1(s.sps), completeShare: Math.round(s.completeShare * 100) / 100 });
       results[s.id] = sum;
       if (!sum.ok) continue;
       good++;
@@ -663,11 +725,22 @@ class Bridge extends EventEmitter {
   }
 
   _save(name, data) {
+    const what = 'Could not write ' + this.files[name] + ': ';
     try {
       writeJson(this.files[name], data);
+      if (this.lastError && this.lastError.startsWith(what)) this.lastError = null;
     } catch (e) {
-      this.lastError = 'Could not write ' + this.files[name] + ': ' + e.message;
+      this.lastError = what + e.message;
     }
+  }
+
+  // Only the settings that differ from the defaults are stored, so a later change of a
+  // default reaches a PC that has saved its settings before.
+  _saveSettings() {
+    const def = defaults();
+    const out = { version: SETTINGS_VERSION };
+    for (const key of Object.keys(this.settings)) if (this.settings[key] !== def[key]) out[key] = this.settings[key];
+    this._save('settings', out);
   }
 
   // ------------------------------------------------------------------------------------
@@ -705,9 +778,9 @@ class Bridge extends EventEmitter {
     this._nav('calibrate');
     if (background) {
       this.session.phase = this.settings.backgroundDelay > 0 ? 'clear' : 'background';
-      this._startCapture(this.settings.backgroundDelay, (ok) => {
+      this._startCapture(this.settings.backgroundDelay, (ok, results) => {
         if (!this.session) return;
-        if (!ok) return this._calEnd('failed', 'The sensor sent too few scans for a background.');
+        if (!ok) return this._calEnd('failed', tooFewScans(results));
         this._calNext();
       });
     } else {
@@ -793,11 +866,20 @@ class Bridge extends EventEmitter {
     for (const t of ses.targets) if (t.captures[s.id]) mine.push({ t, c: t.captures[s.id] });
     let tracks = s.dwell.tracks.filter((tr) => scan.stamp - tr.since >= 0.3 && tr.missed <= 1);
     const fit = ses.fits[s.id];
+    let elsewhere = false;           // one probe-sized blob, but not where the wall width says
     if (mine.length === 1) {
       // One point so far: the probe must be the right distance from it.
       const pxPerM = calib.STAGE_W / this.settings.wallWidth;
       const want = Math.hypot(target.u - mine[0].t.u, target.v - mine[0].t.v) / pxPerM;
-      tracks = tracks.filter((tr) => Math.abs(Math.hypot(tr.mx - mine[0].c.x, tr.my - mine[0].c.y) - want) <= 0.06 * want + 0.15);
+      const dist = (tr) => Math.hypot(tr.mx - mine[0].c.x, tr.my - mine[0].c.y);
+      const near = tracks.filter((tr) => Math.abs(dist(tr) - want) <= 0.06 * want + 0.15);
+      // That distance comes from the wall width setting. If the setting is somewhat wrong,
+      // nothing is where it says: then take the one probe-sized blob between 0.6 and 1.6
+      // times that far, and let the review's width check tell that the setting is off. A leg
+      // at half the distance (mid wall) is still not taken.
+      const loose = near.length ? near : tracks.filter((tr) => dist(tr) >= 0.6 * want && dist(tr) <= 1.6 * want);
+      tracks = loose.length === 1 ? loose : near;
+      elsewhere = !tracks.length && s.dwell.tracks.filter((tr) => dist(tr) >= 0.5).length === 1;
     } else if (mine.length >= 2 && fit && fit.ok) {
       // A provisional fit says where the target is in the sensor's frame.
       const maps = fit.mirrorDecided === 'undecided' ? [fit.alternatives.plain, fit.alternatives.mirrored] : [fit.matrix];
@@ -812,7 +894,7 @@ class Bridge extends EventEmitter {
     if (tracks.length !== 1) {
       view.progress = 0;
       // Nothing usable for a while: the probe may not reach into the scan plane at all.
-      view.hint = tracks.length > 1 ? 'two-objects' : now - ses.targetAt > 6 ? 'not-seen' : null;
+      view.hint = tracks.length > 1 ? 'two-objects' : now - ses.targetAt > 6 ? (elsewhere ? 'wall-width' : 'not-seen') : null;
       return result;
     }
     const tr = tracks[0];
@@ -1093,7 +1175,7 @@ class Bridge extends EventEmitter {
             if (r.ok) this.settings[key] = r.value; else rejected.push(key);
           }
         }
-        this._save('settings', this.settings);
+        this._saveSettings();
         this.merger.configure(this.settings);
         for (const s of this.sensors.values()) s.det.configure(this.settings);
         return { ok: true, settings: this.settings, rejected };
@@ -1189,6 +1271,8 @@ class Bridge extends EventEmitter {
     if (this.stray > 200 && !this.sensors.size) warn('unknown-packets', 'Data is arriving on the sensor port but it is not in the PAVO packet format.');
     if (this.sourceState.state === 'error') warn('source', 'Sensor input: ' + this.sourceState.error);
     if (this.lastError) warn(this.faults ? 'internal' : 'disk', this.lastError);
+    for (const text of this.fileProblems) warn('file', text);
+    if (this.settingsMigrated.length) warn('settings-migrated', 'The settings file came from an older version of this program: ' + this.settingsMigrated.join(', ') + ' went back to today\'s defaults. Check the wall size settings.');
     const ball = this.settings.ballDiameter, offset = this.settings.planeOffset;
     // Fewest balls are missed with the plane about 0.78 ball diameters out
     // (docs/detection-study.md). From 0.87 on the ball barely reaches the plane and the rate

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sensor set-up: Christmas Star Challenge</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Manrope:wght@400;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Manrope:wght@400;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all';window.fontsIn&&fontsIn()">
 <style>
 /* The wall page for setting up the ball sensor. It only shows what the server says
    (topics lidar, lidar.cal, lidar.live, lidar.hit); every button is on the phone page /sensor.
@@ -230,6 +230,7 @@ function screenName() {
 const HINTS = {
   'two-objects': 'Only one thing may touch the wall',
   'not-seen': 'The sensor does not see it here: press it flat on the wall, on the ring',
+  'wall-width': 'Seen, but not where the wall width setting puts this ring: check Wall width in Settings',
   'brace-the-probe': 'Hold steadier: brace it with both hands',
   'remove-probe': 'Take it off the wall to go on',
   'no-data': 'The sensor has stopped sending',
@@ -598,7 +599,9 @@ setInterval(() => {
   render();
 }, 500);
 // The headline font changes the panel's size: choose its place again once it has arrived.
-try { document.fonts && document.fonts.ready.then(() => { shown.where = null; placed.key = null; render(); }); } catch (e) { /* older browser */ }
+// The font stylesheet loads without blocking the page; its onload calls this again.
+window.fontsIn = () => { try { document.fonts && document.fonts.ready.then(() => { shown.where = null; placed.key = null; render(); }); } catch (e) { /* older browser */ } };
+fontsIn();
 </script>
 </body>
 </html>

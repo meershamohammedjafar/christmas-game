@@ -106,6 +106,29 @@ function start(options) {
   const clients = new Set();
   let lastStatus = null;
 
+  // The game settings (prize names and images, game time, start mode, sound) live in the wall
+  // browser's storage. Edge in kiosk mode forgets that storage when it closes, so the server
+  // keeps every change the remote sends ("cfg" messages) in a file (options.cfgFile) and hands
+  // the result to every page that connects; the wall applies it, everything else ignores it.
+  // The wall's own status is not used for this: a freshly started wall reports its defaults
+  // before it has heard anything.
+  const cfgFile = o.cfgFile || null;
+  let savedCfg = null, savedCfgText = '';
+  if (cfgFile) {
+    try {
+      const c = JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, ''));
+      if (c && typeof c === 'object' && !Array.isArray(c)) { savedCfg = c; savedCfgText = JSON.stringify(c); }
+    } catch (e) { /* none yet */ }
+  }
+  function keepCfg(patch) {
+    if (!cfgFile || !patch || typeof patch !== 'object' || Array.isArray(patch)) return;
+    const c = Object.assign({}, savedCfg, patch);
+    const text = JSON.stringify(c);
+    if (text === savedCfgText || text.length > 8192) return;
+    savedCfg = c; savedCfgText = text;
+    try { fs.writeFileSync(cfgFile + '.tmp', text); fs.renameSync(cfgFile + '.tmp', cfgFile); } catch (e) { /* kept in memory */ }
+  }
+
   function broadcast(msg, only) {
     const line = 'data: ' + JSON.stringify(msg) + '\n\n';
     // "only" names a stream a client must have asked for (?scan=1, ?live=1); the game page
@@ -117,6 +140,18 @@ function start(options) {
   if (o.lidar) {
     const { Bridge } = require('./lidar/bridge.js');
     bridge = new Bridge(o.lidar);
+    if (!o.quiet) {
+      // Say it in this window when the sensor port cannot be opened (once, until it opens).
+      let failed = false;
+      bridge.on('source-error', (err) => {
+        if (failed) return;
+        failed = true;
+        console.log('\n  Ball sensor: cannot listen on UDP port ' + bridge.source.port + ' (' + (err.code || err.message) + ').');
+        console.log(err.code === 'EADDRINUSE' ? '  Another program is using that port (PavoView, the Python tools): close it.' : '  Check the address given after --lidar: it must belong to this PC.');
+        console.log('  The server keeps trying every 3 seconds.\n');
+      });
+      bridge.on('listening', (a) => { if (failed) console.log('  Ball sensor: now listening on UDP ' + a.address + ':' + a.port); failed = false; });
+    }
     // A "cmd" from the bridge is a ball the sensor saw on the wall. It is marked on the
     // envelope (the message itself stays {c:"hit",x,y}) so the game bursts the star at once
     // instead of first drawing a ball flying in; a relayed message can never carry the mark.
@@ -138,6 +173,7 @@ function start(options) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
         res.write('retry: 1500\n\n');
         if (lastStatus) res.write('data: ' + JSON.stringify(lastStatus) + '\n\n');
+        if (savedCfg) res.write('data: ' + JSON.stringify({ t: 'cfg', d: { patch: savedCfg } }) + '\n\n');
         if (bridge) {
           // A page that has just loaded gets the sensor state at once, and is told which wall
           // page should be showing (a browser restarted mid-calibration finds its way back).
@@ -156,6 +192,7 @@ function start(options) {
         if (!msg || typeof msg.t !== 'string' || msg.t.length > 40) return send(res, 400, 'application/json', '{"error":"bad message"}');
         const out = { t: msg.t, d: msg.d };
         if (out.t === 'status') lastStatus = out;
+        if (out.t === 'cfg') keepCfg(out.d && out.d.patch);
         broadcast(out);
         return send(res, 200, 'application/json', '{"ok":true}');
       }
@@ -213,18 +250,26 @@ function start(options) {
   server.listen(port, o.host || '0.0.0.0', () => {
     if (o.quiet) return;
     const shown = server.address().port;
-    const ips = Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal).map(n => n.address);
+    // 169.254.x.x is a network port with no network behind it: no phone reaches that.
+    const ips = Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal && !n.address.startsWith('169.254.')).map(n => n.address);
     console.log('\nChristmas Star Challenge is running.\n');
-    console.log('  Wall screen (this PC):   http://localhost:' + shown);
-    for (const ip of ips) console.log('  Phone / iPad remote:     http://' + ip + ':' + shown + '/remote');
-    if (bridge) {
-      const src = bridge.source;
-      console.log('\n  Ball sensor:             ' + (src.type === 'replay' ? 'replaying ' + src.file : 'listening on UDP ' + (src.address || '0.0.0.0') + ':' + src.port));
-      for (const ip of ips) console.log('  Sensor page (technician): http://' + ip + ':' + shown + '/sensor');
-      // The calibration holds for one window size only, so the wall browser must always open the same way.
-      console.log('  Wall browser:            chrome --kiosk --autoplay-policy=no-user-gesture-required http://localhost:' + shown);
+    console.log('  Wall screen (this PC):     http://localhost:' + shown);
+    console.log('  Remote on this PC:         http://localhost:' + shown + '/remote');
+    if (bridge) console.log('  Sensor page on this PC:    http://localhost:' + shown + '/sensor');
+    if (ips.length) {
+      console.log('\n  On a phone or iPad on the same Wi-Fi, try these one by one until one opens');
+      console.log('  (this PC has several network ports, the sensor\'s among them, and only the Wi-Fi one works):');
+      for (const ip of ips) console.log('    Remote:      http://' + ip + ':' + shown + '/remote');
+      if (bridge) for (const ip of ips) console.log('    Sensor page: http://' + ip + ':' + shown + '/sensor');
     }
-    console.log('\nKeep this window open. Phones must be on the same Wi-Fi as this PC.\n');
+    if (bridge) {
+      const src = bridge.source, where = (src.address || '0.0.0.0') + ':' + src.port;
+      const state = bridge.sourceState.state;
+      console.log('\n  Ball sensor:               ' + (src.type === 'replay' ? 'replaying ' + src.file : state === 'error' ? 'cannot open UDP ' + where + ' (see the message above)' : state === 'listening' ? 'listening on UDP ' + where : 'opening UDP ' + where));
+      // The calibration holds for one window size only, so the wall browser must always open the same way.
+      console.log('  Wall browser:              always start it with start.bat (full screen, sound allowed)');
+    }
+    console.log('\nKeep this window open.\n');
   });
 
   return {
@@ -239,6 +284,18 @@ function start(options) {
   };
 }
 
-if (require.main === module) start(parseArgs(process.argv.slice(2)));
+if (require.main === module) {
+  const app = start(Object.assign(parseArgs(process.argv.slice(2)), { cfgFile: path.join(UPLOADS, 'game-settings.json') }));
+  // Port taken: most likely the game is already running in another window. Say so in plain
+  // words and stop with code 3, which start.bat takes as "do not start again".
+  app.server.on('error', (e) => {
+    if (e.code !== 'EADDRINUSE') throw e;
+    const port = Number(process.env.PORT) || 8080;
+    console.error('\nPort ' + port + ' is already in use, so this server cannot start.');
+    console.error('The game is probably already running in another window (look for "Christmas Star Challenge server"');
+    console.error('in the taskbar), or another program uses port ' + port + '. Close it and start again.\n');
+    process.exit(3);
+  });
+}
 
 module.exports = { start, parseArgs };

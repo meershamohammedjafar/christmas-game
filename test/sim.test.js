@@ -23,8 +23,11 @@ const CLI = path.resolve(__dirname, '..', 'tools', 'pavo-sim.js');
 // (30.985 per second), 750 points per revolution, so 1032.75 microseconds per 24-point packet.
 const REAL = { revHz: 30.985, pointsPerRev: 750, step: 48, beams: 562, packetMicros: 1032.75, packetsPerRev: 31.25 };
 
+// The tests of packets, timing and ray geometry below were worked out for the first assumed
+// world (10 m x 4 m wall, sensor above the top edge): they keep using it by name. The venue
+// world that is now the default has its own section further down.
 // A scene with nothing uncertain in it: thin beam, no noise, floor only.
-const CLEAN = { beam: 'ideal', noise: false, shake: false, background: 'open', scanner: { periodJitter: 0, tickJitter: 0 } };
+const CLEAN = { world: 'top10x4', beam: 'ideal', noise: false, shake: false, background: 'open', scanner: { periodJitter: 0, tickJitter: 0 } };
 
 const tmpDirs = [];
 process.on('exit', () => { for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -81,7 +84,7 @@ function listener() {
 // Packets
 
 test('packets are real PAVO packets and parse back to the points that were generated', () => {
-  const sim = new Simulator({ seed: 4, crowd: 30 });
+  const sim = new Simulator({ world: 'top10x4', seed: 4, crowd: 30 });
   sim.throwBall({ u: 0.3, v: 0.6, at: 0.4 });
   sim.hold({ u: 0.7, v: 0.8, at: 0.1, seconds: 1 });
   const holder = pavo.createPacket();
@@ -119,7 +122,7 @@ test('packets are real PAVO packets and parse back to the points that were gener
 });
 
 test('scan rate, points per scan, azimuth step and grid match the real sensor', () => {
-  const sim = new Simulator({ seed: 2 });
+  const sim = new Simulator({ world: 'top10x4', seed: 2 });
   const scans = [];
   const packetsPerRev = [];
   let count = 0, lastAz = -1;
@@ -157,29 +160,29 @@ test('scan rate, points per scan, azimuth step and grid match the real sensor', 
 });
 
 test('merge 1 gives the 0.24 degree setting; a random or drifting grid still assembles', () => {
-  const fine = new Simulator({ seed: 2, scanner: { pointsPerRev: 1500 } });
+  const fine = new Simulator({ world: 'top10x4', seed: 2, scanner: { pointsPerRev: 1500 } });
   const a = scansUntil(fine, 1).slice(1);
   assert.ok(a.length >= 29);
   assert.ok(a.every((s) => s.step === 24 && s.beams === 1125 && s.complete));
   assert.ok(Math.abs(fine.packets / fine.time - 2 * REAL.revHz * REAL.packetsPerRev) < 4, 'twice the packet rate');
 
-  const one = new Simulator({ seed: 5, scanner: { gridPhase: 'random' } });
-  const two = new Simulator({ seed: 6, scanner: { gridPhase: 'random' } });
+  const one = new Simulator({ world: 'top10x4', seed: 5, scanner: { gridPhase: 'random' } });
+  const two = new Simulator({ world: 'top10x4', seed: 6, scanner: { gridPhase: 'random' } });
   const s1 = scansUntil(one, 0.3)[3], s2 = scansUntil(two, 0.3)[3];
   assert.ok(s1.complete && s2.complete);
   assert.notEqual(s1.az[0] % 48, s2.az[0] % 48, 'different seeds, different grid phase');
 
-  const drift = new Simulator({ seed: 2, scanner: { gridDrift: 7 } });
+  const drift = new Simulator({ world: 'top10x4', seed: 2, scanner: { gridDrift: 7 } });
   const d = scansUntil(drift, 1).slice(1);
   assert.ok(d.length >= 29 && d.every((s) => s.complete && s.beams >= 562), 'a drifting grid gives complete scans');
   assert.equal((d[5].az[10] - d[4].az[10] + 48) % 48, 7, 'the azimuth set moves by 0.07 degrees per scan');
   assert.ok(d.every((s, i) => i === 0 || s.rev === d[i - 1].rev + 1), 'one scan per revolution');
-  assert.throws(() => new Simulator({ scanner: { pointsPerRev: 700 } }), /pointsPerRev/);
+  assert.throws(() => new Simulator({ world: 'top10x4', scanner: { pointsPerRev: 700 } }), /pointsPerRev/);
 });
 
 test('the sensor clock restarts after one hour like the real one', () => {
   // Start 0.2 s before the hour is full.
-  const sim = new Simulator({ seed: 1, scanner: { clockStart: pavo.CLOCK_WRAP - 200000 } });
+  const sim = new Simulator({ world: 'top10x4', seed: 1, scanner: { clockStart: pavo.CLOCK_WRAP - 200000 } });
   let wrapped = false, last = -1;
   const stamps = [];
   while (sim.nextPacketTime() <= 1) {
@@ -200,8 +203,8 @@ test('the sensor clock restarts after one hour like the real one', () => {
 
 test('a static world gives stable ranges with the stated noise', () => {
   // A flat surface 1 m in front of the sensor, and the floor 4.35 m below it.
-  const near = new Simulator({ seed: 9, shake: false, background: { segments: [{ ax: 3, ay: 0.75, bx: 7, by: 0.75, reflect: 0.5 }] } });
-  const far = new Simulator({ seed: 9, shake: false, background: 'open' });
+  const near = new Simulator({ world: 'top10x4', seed: 9, shake: false, background: { segments: [{ ax: 3, ay: 0.75, bx: 7, by: 0.75, reflect: 0.5 }] } });
+  const far = new Simulator({ world: 'top10x4', seed: 9, shake: false, background: 'open' });
   const cases = [
     { sim: near, depth: 1.0, sd: [3.1, 3.9] },      // 3 mm + 0.4 mm per metre, plus the 2 mm rounding
     { sim: far, depth: 4.35, sd: [4.4, 5.8] },      // grows with range
@@ -249,7 +252,7 @@ test('without noise the empty scene repeats exactly and the floor is where geome
 });
 
 test('the default mall scene has a floor, a pillar, a ceiling and directions with no return', () => {
-  const sim = new Simulator({ seed: 3 });
+  const sim = new Simulator({ world: 'top10x4', seed: 3 });
   const s = scansUntil(sim, 0.3)[4];
   assert.ok(s.n > 300 && s.n < REAL.beams, s.n + ' of 562 directions return');
   let floor = 0, pillar = 0, ceiling = 0;
@@ -483,7 +486,7 @@ test('time in the plane follows d (1 + 1/e) / v + contact time', () => {
 });
 
 test('ground truth can be exported and ties throws to the scans that saw them', () => {
-  const sim = new Simulator({ seed: 21 });
+  const sim = new Simulator({ world: 'top10x4', seed: 21 });
   const scans = new Map();
   const throws = [];
   for (let i = 0; i < 30; i++) throws.push(sim.throwRandom({ at: 1 + i * 0.5, speed: [5, 10] }));
@@ -520,7 +523,7 @@ test('ground truth can be exported and ties throws to the scans that saw them', 
 
 test('the virtual clock run is deterministic for a fixed seed', () => {
   const digest = (seed) => {
-    const sim = new Simulator({ seed, crowd: 20, noise: { spikes: 2 } });
+    const sim = new Simulator({ world: 'top10x4', seed, crowd: 20, noise: { spikes: 2 } });
     const hash = crypto.createHash('sha256');
     for (let i = 0; i < 6; i++) sim.throwRandom({ at: 0.3 + i * 0.25 });
     sim.hold({ u: 0.2, v: 0.8, at: 0.5, seconds: 0.8, probe: 'hand' });
@@ -535,8 +538,8 @@ test('the virtual clock run is deterministic for a fixed seed', () => {
 test('two simulators with one seed share a world: a second sensor sees the same throws', () => {
   // Same seed and the same commands give the same balls, hands and passers-by. Each sensor
   // has its own position, its own rotor phase and its own measurement noise.
-  const a = new Simulator({ seed: 31, crowd: 30 });
-  const b = new Simulator({ seed: 31, crowd: 30, sensor: { x: 2.5 }, scanner: { startTurn: 0.37 } });
+  const a = new Simulator({ world: 'top10x4', seed: 31, crowd: 30 });
+  const b = new Simulator({ world: 'top10x4', seed: 31, crowd: 30, sensor: { x: 2.5 }, scanner: { startTurn: 0.37 } });
   const ta = [], tb = [];
   for (let i = 0; i < 40; i++) { ta.push(a.throwRandom({ at: 1 + i * 0.5 })); tb.push(b.throwRandom({ at: 1 + i * 0.5 })); }
   a.run(22);
@@ -658,7 +661,7 @@ test('sensor shake after an impact moves the background for a moment, then settl
 // Hands, probes, people
 
 test('a held ball is seen at its real place while it is held, and gone after release', () => {
-  const sim = new Simulator({ seed: 12, shake: false });
+  const sim = new Simulator({ world: 'top10x4', seed: 12, shake: false });
   const truth = sim.hold({ u: 0.25, v: 0.8, probe: 'ball', diameter: 0.15, at: 0.2 });
   assert.ok(Math.hypot(truth.actual.x - truth.x, truth.actual.y - truth.y) < 0.08, 'a person lands within centimetres of the target');
   assert.notDeepEqual([truth.actual.x, truth.actual.y], [truth.x, truth.y]);
@@ -693,10 +696,10 @@ test('a flat hand is not in a plane 10 cm out: the sensor sees the forearm below
 });
 
 test('people beyond the wall edge appear outside the wall rectangle only', () => {
-  const sim = new Simulator({ seed: 5, shake: false });
+  const sim = new Simulator({ world: 'top10x4', seed: 5, shake: false });
   // Walking through the plane 1.2 m right of the wall, on the open side.
   const truth = sim.walker({ x: 10.8, z: 1.0, vz: -1.2, at: 0.1, seconds: 1.6, reflect: 0.6 });
-  const empty = scansUntil(new Simulator({ seed: 5, shake: false }), 0.2).pop();
+  const empty = scansUntil(new Simulator({ world: 'top10x4', seed: 5, shake: false }), 0.2).pop();
   const background = new Map();
   for (let i = 0; i < empty.n; i++) background.set(empty.az[i], empty.dist[i]);
   let foreground = 0;
@@ -711,7 +714,7 @@ test('people beyond the wall edge appear outside the wall rectangle only', () =>
   }
   assert.ok(foreground > 50 && truth.points > 50, 'the walker crosses the beam');
   // The crowd option keeps people outside the wall too.
-  const crowd = new Simulator({ seed: 3, crowd: 60 });
+  const crowd = new Simulator({ world: 'top10x4', seed: 3, crowd: 60 });
   crowd.run(20);
   const walkers = crowd.truth.filter((r) => r.kind === 'walker');
   assert.ok(walkers.length >= 5);

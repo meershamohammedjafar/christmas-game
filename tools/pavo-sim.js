@@ -40,17 +40,25 @@ Output
   --quiet               print nothing but errors
 
 World
+  --world stage|top10x4 stage (default): the venue, a 5 m x 2 m wall 0.4 m above a stage floor,
+                        sensor under the bottom edge at the centre looking up, loudspeakers at
+                        the side edges, a dark canopy along the top. top10x4: the first
+                        assumption, 10 m x 4 m with the sensor above the top edge, for comparison
   --seed n              same seed, same run (default 1)
   --offset m            scan plane distance from the wall (default 0.10)
   --pitch deg, --roll deg   plane tilt (plane leaves the wall towards the bottom / the right)
   --yaw deg, --mirror   sensor rotation in the plane; sensor mounted the other way round
-  --sensor-x m, --sensor-above m   sensor position (default: centre, 0.25 m above the top edge)
+  --sensor-x m          sensor position from the left edge (default: centre)
+  --sensor-below m      stage: metres below the bottom edge (default 0.18)
+  --sensor-above m      top10x4: metres above the top edge (default 0.25)
+  --width m, --height m wall size (default 5 x 2; the stage stays 2000 x 800 px)
+  --canopy r            stage: reflectivity of the canopy, 0 = it returns nothing (default 0.04)
   --model 10H|20H|30H   range class of the sensor (default 10H)
   --merge 1|2           2 = 0.48 deg per point (default), 1 = 0.24 deg
   --beam ideal|normal|pessimistic   how a beam that is partly on an object behaves
   --no-noise, --no-shake
-  --background mall|open|none
-  --floor-gap m         floor below the wall's bottom edge (default 0.10)
+  --background stage|mall|open|none
+  --floor-gap m         floor below the wall's bottom edge (default 0.40)
   --walkers n           people per minute walking through the plane beyond the wall edges
   --spikes n            stray single short readings per second
 
@@ -61,7 +69,7 @@ Scenarios (--scenario a,b,...)
   grid      throws at a fixed 5 x 3 grid of points, one every 1/rate seconds
   hold      a probe held at --at u,v for --hold seconds (default: until released);
             --probe ball|cylinder|fist|hand
-  rest      a ball lying at the foot of the wall at --at u
+  rest      a ball lying on the floor against the wall at --at u
   follow    follow the calibration prompts of the server at --server (default
             http://localhost:8080): hold the probe on each target the wall shows
 
@@ -77,13 +85,13 @@ Control port (JSON; POST a body or GET with a query string)
 `;
 
 const NUMBERS = ['source-port', 'seconds', 'loss', 'seed', 'offset', 'pitch', 'roll', 'yaw', 'sensor-x', 'sensor-above',
-  'merge', 'floor-gap', 'walkers', 'spikes', 'rate', 'count', 'hold', 'aim-sd', 'reaction'];
+  'sensor-below', 'width', 'height', 'canopy', 'merge', 'floor-gap', 'walkers', 'spikes', 'rate', 'count', 'hold', 'aim-sd', 'reaction'];
 const FLAGS = ['fast', 'quiet', 'mirror', 'no-noise', 'no-shake', 'help'];
 
 // "--name value" pairs and bare flags into an object. Unknown options are an error: a typo
 // should not silently run the default.
 function parseArgs(argv) {
-  const known = new Set(NUMBERS.concat(FLAGS, ['to', 'bind', 'record', 'control', 'control-host', 'truth', 'model', 'beam', 'background',
+  const known = new Set(NUMBERS.concat(FLAGS, ['to', 'bind', 'record', 'control', 'control-host', 'truth', 'model', 'beam', 'background', 'world',
     'scenario', 'speed', 'diameter', 'incidence', 'at', 'probe', 'server']));
   const out = {};
   for (let i = 0; i < argv.length; i++) {
@@ -113,6 +121,11 @@ function range(text, fallback) {
 
 function simOptions(a) {
   const o = { seed: a.seed === undefined ? 1 : a.seed, wall: {}, plane: {}, sensor: {}, scanner: {} };
+  if (a.world !== undefined) o.world = a.world;
+  if (a.width !== undefined) o.wall.width = a.width;
+  if (a.height !== undefined) o.wall.height = a.height;
+  if (a['sensor-below'] !== undefined) o.sensor.below = a['sensor-below'];
+  if (a.canopy !== undefined) o.venue = { canopy: a.canopy };
   if (a.offset !== undefined) o.plane.offset = a.offset;
   if (a.pitch !== undefined) o.plane.pitchDeg = a.pitch;
   if (a.roll !== undefined) o.plane.rollDeg = a.roll;

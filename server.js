@@ -23,16 +23,17 @@ const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'im
 const MIME = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml' };
 fs.mkdirSync(UPLOADS, { recursive: true });
 
-// Added to the game page only when the sensor is on. The wall browser has no keyboard at
-// the venue, so the server tells it when to show the calibration page; it also reports the
-// size the game is drawn at, because a calibration made at another size puts hits off target.
-// The phone remote (#remote) is the same page and must stay where it is.
-const WALL_SCRIPT = '<script>window.CSC_LIDAR=true;(function(){if(location.hash==="#remote")return;' +
-  'function size(){try{fetch("api/lidar/cmd",{method:"POST",headers:{"content-type":"application/json"},' +
-  'body:JSON.stringify({cmd:"viewport",page:"game",w:innerWidth,h:innerHeight,dpr:window.devicePixelRatio||1})}).catch(function(){})}catch(e){}}' +
-  'try{var es=new EventSource("api/events");es.onmessage=function(e){try{var m=JSON.parse(e.data);' +
-  'if(m&&m.t==="nav"&&m.d&&m.d.to==="calibrate")location.href="/calibrate"}catch(x){}}}catch(e){}' +
-  'addEventListener("resize",size);size()})()</script>';
+// Added to the game page only when the sensor is on. The game itself (demo.html, in server
+// mode) does the rest from the messages it receives: on "nav" it lays the set-up page over
+// the game in a frame, without leaving the page, so the window keeps its size and its
+// full-screen state; and it reports the size it is drawn at, because a calibration made at
+// another size puts hits off target.
+const WALL_SCRIPT = '<script>window.CSC_LIDAR=true</script>';
+
+// Sound files the game asks for by a relative address (assets/win.mp3). Nothing else in
+// that folder is served.
+const ASSETS = path.join(ROOT, 'assets');
+const SOUND = { mp3: 'audio/mpeg' };
 
 function page(lidar) {
   // The game file is an HTML fragment (that is how it is published as an artifact); wrap it here.
@@ -45,6 +46,21 @@ function page(lidar) {
 function send(res, code, type, data) {
   res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
   res.end(data);
+}
+// A whole file, or the byte range the browser asks for (its audio player seeks with ranges).
+function sendFile(req, res, file, type) {
+  const size = fs.statSync(file).size;
+  const head = { 'content-type': type, 'accept-ranges': 'bytes', 'cache-control': 'public, max-age=3600' };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (m && (m[1] || m[2])) {
+    const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+    const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+    if (start > end || start >= size) { res.writeHead(416, { 'content-range': 'bytes */' + size }); return res.end(); }
+    res.writeHead(206, Object.assign(head, { 'content-range': 'bytes ' + start + '-' + end + '/' + size, 'content-length': end - start + 1 }));
+    return fs.createReadStream(file, { start, end }).pipe(res);
+  }
+  res.writeHead(200, Object.assign(head, { 'content-length': size }));
+  fs.createReadStream(file).pipe(res);
 }
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
@@ -95,7 +111,10 @@ function start(options) {
   if (o.lidar) {
     const { Bridge } = require('./lidar/bridge.js');
     bridge = new Bridge(o.lidar);
-    bridge.on('msg', (t, d) => broadcast({ t, d }, t === 'lidar.scan' ? 'wantScan' : t === 'lidar.live' ? 'wantLive' : null));
+    // A "cmd" from the bridge is a ball the sensor saw on the wall. It is marked on the
+    // envelope (the message itself stays {c:"hit",x,y}) so the game bursts the star at once
+    // instead of first drawing a ball flying in; a relayed message can never carry the mark.
+    bridge.on('msg', (t, d) => broadcast(t === 'cmd' ? { t, d, src: 'sensor' } : { t, d }, t === 'lidar.scan' ? 'wantScan' : t === 'lidar.live' ? 'wantLive' : null));
     bridge.start();
   }
   const sensorPage = (name) => {
@@ -150,6 +169,14 @@ function start(options) {
         if (!/^[A-Za-z0-9_.-]+$/.test(name) || !MIME[ext] || ext === 'svg' || !fs.existsSync(file)) return send(res, 404, 'text/plain', 'Not found');
         res.writeHead(200, { 'content-type': MIME[ext], 'cache-control': 'public, max-age=86400' });
         return fs.createReadStream(file).pipe(res);
+      }
+      if (req.method === 'GET' && url.pathname.startsWith('/assets/')) {
+        // The name must be a plain file name with a sound extension: no folders, no "..".
+        const name = url.pathname.slice('/assets/'.length);
+        const type = SOUND[name.split('.').pop()];
+        const file = path.join(ASSETS, name);
+        if (!/^[A-Za-z0-9_-]+\.[a-z0-9]+$/.test(name) || !type || !fs.existsSync(file)) return send(res, 404, 'text/plain', 'Not found');
+        return sendFile(req, res, file, type);
       }
       if (url.pathname === '/calibrate' || url.pathname === '/sensor' || url.pathname.startsWith('/api/lidar/')) {
         if (!bridge) return send(res, 404, 'text/plain', 'Not found: the ball sensor is off. Start the server with --lidar (or --replay <file.pavo>).');

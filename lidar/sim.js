@@ -3,6 +3,12 @@
 // same 126-byte packets the real sensor sends, from a world with the LED wall, a floor, side
 // structures, thrown balls, hands on calibration targets and people walking past.
 //
+// The default world is the venue as photographed: a 5 m x 2 m wall whose bottom edge is 0.4 m
+// above a carpeted stage floor, the sensor on the black strip under the picture at the bottom
+// centre looking up, a loudspeaker stack at each side edge and a dark canopy along the top
+// edge. The earlier assumption (10 m x 4 m, sensor above the top edge looking down, a mall
+// around it) is kept as { world: 'top10x4' } so the two can be compared.
+//
 // It is the independent ground truth for the detector, so it shares no code with it. The only
 // project module used is pavo.js, for the packet layout.
 //
@@ -27,6 +33,7 @@
 //
 // Use
 //   const sim = new Simulator({ seed: 1, plane: { offset: 0.10 } });      // see DEFAULTS
+//   const old = new Simulator({ world: 'top10x4' });                      // see WORLDS
 //   const truth = sim.throwBall({ u: 0.4, v: 0.3, speed: 8, at: 1.0 });   // or throwRandom()
 //   sim.run(2.0, (scan) => { ... });        // scans as pavo.Assembler builds them, plus scan.rev
 //   truth.seen, truth.sightings             // which revolutions returned points from the ball
@@ -61,9 +68,10 @@ const BEAMS = {
 
 const DEFAULTS = {
   seed: 1,
+  world: 'stage',            // which entry of WORLDS the wall, sensor and background start from
   wall: {
-    width: 10, height: 4,
-    bottomAboveFloor: 0.1,   // the floor line lies this far below the wall's bottom edge
+    width: 5, height: 2,
+    bottomAboveFloor: 0.4,   // the floor line lies this far below the wall's bottom edge
     frame: 0.03,             // the wall face extends this far past the pixel area
     reflect: 0.08,           // LED face: dark, and only ever seen at a grazing angle
     graze: 0.02,             // light that still comes back from the face at grazing incidence
@@ -74,10 +82,13 @@ const DEFAULTS = {
     rollDeg: 0,              // > 0: the plane moves away from the wall towards the right
   },
   sensor: {
+    mount: 'bottom',         // 'bottom': under the bottom edge looking up; 'top': above the top edge looking down
     x: null,                 // metres from the left edge; null = centre
-    above: 0.25,             // metres above the top edge
-    yawDeg: 0,               // > 0: the sensor's front swings from straight down towards +X
-    mirror: false,           // false: sensor +x is wall +X (the sensor's top faces the players)
+    below: 0.18,             // mount 'bottom': metres below the bottom edge
+    above: 0.25,             // mount 'top': metres above the top edge
+    yawDeg: 0,               // > 0: the front swings away from straight at the wall (top: towards +X, bottom: towards -X)
+    mirror: false,           // false: the sensor's top faces the players (top: sensor +x is wall +X,
+                             // bottom: sensor +x is wall -X); true: the unit is the other way up
     model: '10H',            // or { r90, r10 }
     minRange: 0.09,
   },
@@ -100,12 +111,37 @@ const DEFAULTS = {
     intensity: 0.8,          // spread of the intensity value
     spikes: 0,               // stray single short readings per second (cross-talk, insects)
   },
-  // Sensor shake for a 15 cm foam ball landing at 10 m/s; other impacts scale with size and
-  // speed. Amplitudes in degrees, decaying with time constant tau. 0 or false turns it off.
-  shake: { yawDeg: 0.05, tiltDeg: 0.02, tau: 0.15, hz: 17 },
-  background: 'mall',        // 'mall', 'open' (floor only), 'none', or { segments: [...] }
+  // Sensor shake for a 15 cm foam ball landing at 10 m/s a metre or more from the sensor;
+  // other impacts scale with size and speed. Amplitudes in degrees, decaying with time
+  // constant tau. A ball landing on or right next to the sensor shakes it far more: the
+  // amplitude is multiplied by 1 + near * exp(-(distance / nearRadius)^2). All of it is an
+  // assumption: nobody has measured the real mount. 0 or false turns it off.
+  shake: { yawDeg: 0.05, tiltDeg: 0.02, tau: 0.15, hz: 17, near: 6, nearRadius: 0.3 },
+  background: 'stage',       // 'stage', 'mall', 'open' (floor only), 'none', or { segments: [...] }
+  // The 'stage' background in numbers. Reflectivities are guesses from the photos.
+  venue: {
+    canopy: 0.04,            // reflectivity of the black canopy along the top edge; 0 = it never returns
+    canopyAbove: 0.04,       // where the scan plane meets it, metres above the top edge
+    floor: 0.2,              // dark grey carpet
+    speakers: true,          // loudspeaker stack (subwoofer, pole, column) at each side edge
+  },
   gravity: 9.81,
   crowd: 0,                  // people per minute walking through the plane beyond the wall edges
+};
+
+// Named starting points. A world only changes the defaults; options given to the Simulator
+// still win.
+//   stage     the venue as photographed (see the top of this file)
+//   top10x4   the first assumption: a 10 m x 4 m wall reaching almost to the floor, the sensor
+//             0.25 m above the top edge looking down, a shopping mall around it
+const WORLDS = {
+  stage: {},
+  top10x4: {
+    wall: { width: 10, height: 4, bottomAboveFloor: 0.1 },
+    sensor: { mount: 'top' },
+    background: 'mall',
+    shake: { near: 0 },
+  },
 };
 
 // ---------------------------------------------------------------------------------------
@@ -272,10 +308,48 @@ function mallBackground(W, H, floorY) {
   return list;
 }
 
-function buildBackground(option, W, H, floorY) {
+// The venue from the owner's photos, as the scan plane a few centimetres in front of the wall
+// cuts it. Looking up from the bottom centre the sensor sees:
+//   - the stage floor 0.4 m under the picture (it is only 0.2 m under the sensor, so it fills
+//     everything below the horizontal);
+//   - at each side edge a loudspeaker stack: a subwoofer on the floor whose top is level with
+//     the bottom of the picture, a thin pole, and a column speaker up to 1.6 m;
+//   - past the left stack a wall with an equipment rack behind glass (the glass returns
+//     nothing); past the right stack a wall panel that ends 0.9 m above the picture's bottom
+//     edge, with the open venue behind it: a far wall, and people walking by;
+//   - along the top edge the black canopy. It is dark and seen at a slant towards the
+//     corners, so with the short-range sensor model its returns come and go there.
+// Sizes are read off the photos to about 10 cm. Fixed, not random, so tests see one scene.
+function stageBackground(W, H, floorY, venue) {
+  const v = Object.assign({}, DEFAULTS.venue, venue);
+  const list = [];
+  const side = 1.0;                                    // the stage is a metre wider than the wall each side
+  list.push(seg(-side, floorY, W + side, floorY, v.floor, 'stage floor'));
+  if (v.speakers) {
+    list.push(...rect(-0.62, H - 0.02, -0.02, floorY, 0.08, 'left subwoofer'));
+    list.push(...rect(-0.34, H - 0.75, -0.30, H - 0.02, 0.3, 'left pole'));
+    list.push(...rect(-0.39, H - 1.6, -0.25, H - 0.75, 0.08, 'left column speaker'));
+    list.push(...rect(W + 0.02, H - 0.02, W + 0.62, floorY, 0.08, 'right subwoofer'));
+    list.push(...rect(W + 0.30, H - 0.75, W + 0.34, H - 0.02, 0.3, 'right pole'));
+    list.push(...rect(W + 0.25, H - 1.6, W + 0.39, H - 0.75, 0.08, 'right column speaker'));
+  }
+  const top = -v.canopyAbove;
+  if (v.canopy > 0) list.push(seg(-side, top, W + side, top, v.canopy, 'canopy'));
+  list.push(seg(-side, top, -side, H - 1.3, 0.4, 'left wall'));
+  list.push(seg(-side, H - 1.3, -side, H - 0.3, 0.02, 'rack glass'));
+  list.push(seg(-side, H - 0.3, -side, floorY, 0.4, 'left wall'));
+  list.push(seg(W + side, top, W + side, H - 0.9, 0.4, 'right panel'));
+  list.push(seg(W + side, floorY, W + side, floorY + 0.3, 0.3, 'stage side'));
+  list.push(seg(W + side, floorY + 0.3, W + 7, floorY + 0.3, 0.3, 'venue floor'));
+  list.push(seg(W + 5.5, top, W + 5.5, floorY + 0.3, 0.4, 'far wall'));
+  return list;
+}
+
+function buildBackground(option, W, H, floorY, venue) {
   if (option === 'none' || option === false || option === null) return [];
   if (option === 'open') return [seg(-14, floorY, W + 14, floorY, 0.5, 'floor')];
-  if (option === 'mall' || option === undefined) return mallBackground(W, H, floorY);
+  if (option === 'stage' || option === undefined) return stageBackground(W, H, floorY, venue);
+  if (option === 'mall') return mallBackground(W, H, floorY);
   if (isObject(option) && Array.isArray(option.segments)) {
     return option.segments.map((s) => seg(s.ax, s.ay, s.bx, s.by, s.reflect === undefined ? 0.5 : s.reflect, s.name || 'custom'));
   }
@@ -538,7 +612,11 @@ class Rig {
 
 class Simulator {
   constructor(options) {
-    const o = this.options = withDefaults(DEFAULTS, options);
+    const worldName = (options && options.world) || DEFAULTS.world;
+    const world = WORLDS[worldName];
+    if (!world) throw new Error('unknown world: ' + worldName + ' (use ' + Object.keys(WORLDS).join(' or ') + ')');
+    const o = this.options = withDefaults(withDefaults(DEFAULTS, world), options);
+    o.world = worldName;
     this.seed = o.seed;
     // Separate streams, so adding a throw does not change the measurement noise of the scene.
     this._rndNoise = makeRandom(o.seed * 7919 + 1);
@@ -564,19 +642,29 @@ class Simulator {
     this.noise = o.noise === false || o.noise === 'none'
       ? { range: 0, rangePerMetre: 0, dropout: 0, intensity: 0, spikes: 0 }
       : Object.assign({}, DEFAULTS.noise, o.noise);
-    this.shake = o.shake ? Object.assign({}, DEFAULTS.shake, o.shake === true ? {} : o.shake) : null;
+    this.shake = o.shake ? Object.assign({}, DEFAULTS.shake, world.shake, o.shake === true ? {} : o.shake) : null;
 
-    // Pose.
-    this._yaw = o.sensor.yawDeg * DEG;
+    // Pose. A sensor under the wall is the same unit turned half a turn in its own plane.
+    if (o.sensor.mount !== 'top' && o.sensor.mount !== 'bottom') throw new Error('unknown sensor mount: ' + o.sensor.mount + ' (use bottom or top)');
+    this.mount = o.sensor.mount;
+    const bottom = this.mount === 'bottom';
+    this._yaw = o.sensor.yawDeg * DEG + (bottom ? Math.PI : 0);
     this._pitch = o.plane.pitchDeg * DEG;
     this._roll = o.plane.rollDeg * DEG;
     this._mirror = !!o.sensor.mirror;
     const sx = o.sensor.x === null || o.sensor.x === undefined ? this.W / 2 : o.sensor.x;
-    this._pose = setPose(makePose(), sx, -o.sensor.above, o.plane.offset, this._yaw, this._pitch, this._roll, this._mirror);
+    const sy = bottom ? this.H + o.sensor.below : -o.sensor.above;
+    this._pose = setPose(makePose(), sx, sy, o.plane.offset, this._yaw, this._pitch, this._roll, this._mirror);
     this._shaken = makePose();
     this._shakes = [];
 
-    this.segments = buildBackground(o.background, this.W, this.H, this.floorY);
+    this.segments = buildBackground(o.background, this.W, this.H, this.floorY, o.venue);
+    // Where passers-by cross the plane: beyond the wall edges, as X ranges left and right.
+    // On the stage the left side is a narrow gap between the speakers and the rack; the
+    // right side is open to the venue.
+    this._crowdZones = o.background === 'stage'
+      ? { left: [-0.95, -0.75], right: [this.W + 0.75, this.W + 3], leftShare: 0.2 }
+      : { left: [-3, -0.9], right: [this.W + 0.6, this.W + 3], leftShare: 0.5 };
     this._static = new Map();     // per azimuth: what the empty scene returns
     this._scratch = this._newEntry();
 
@@ -712,7 +800,12 @@ class Simulator {
     };
     const ball = new Ball(this, c, truth);
     this._surveyBall(ball);
-    if (this.shake) this._addShake(c.tc + c.contact / 2, Math.min(4, Math.pow(D / 0.15, 3) * Math.abs(c.vz) / 10));
+    if (this.shake) {
+      // The sensor is in the firing line: an impact on or beside it shakes it much harder.
+      const away = Math.hypot(at.x - this._pose.sx, at.y - this._pose.sy);
+      const near = this.shake.near > 0 ? 1 + this.shake.near * Math.exp(-Math.pow(away / this.shake.nearRadius, 2)) : 1;
+      this._addShake(c.tc + c.contact / 2, Math.min(4, Math.pow(D / 0.15, 3) * Math.abs(c.vz) / 10) * near);
+    }
     this.truth.push(truth);
     this._add(ball);
     return truth;
@@ -1216,8 +1309,9 @@ class Simulator {
     const rnd = this._rndCrowd;
     const t = this._crowdNext;
     this._crowdNext = t - Math.log(1 - rnd()) * 60 / this.options.crowd;
-    const left = rnd() < 0.5;
-    const x = left ? rnd.between(-3, -0.9) : rnd.between(this.W + 0.6, this.W + 3);
+    const z = this._crowdZones;
+    const left = rnd() < z.leftShare;
+    const x = left ? rnd.between(z.left[0], z.left[1]) : rnd.between(z.right[0], z.right[1]);
     const towards = rnd() < 0.5;                        // walking towards the wall line or away
     const speed = rnd.between(0.8, 1.6);
     this.walker({ at: t, x, z: towards ? 2 : -2, vx: rnd.between(-0.2, 0.2), vz: towards ? -speed : speed,
@@ -1320,7 +1414,8 @@ class Simulator {
     const corners = [[0, 0], [this.W, 0], [0, this.H], [this.W, this.H], [this.W / 2, this.H / 2]];
     return {
       wall: { width: this.W, height: this.H, floorY: this.floorY },
-      sensor: { x: p.sx, y: p.sy, z: p.sz, yawDeg: o.sensor.yawDeg, mirror: this._mirror, model: o.sensor.model },
+      world: o.world,
+      sensor: { mount: this.mount, x: p.sx, y: p.sy, z: p.sz, yawDeg: o.sensor.yawDeg, mirror: this._mirror, model: o.sensor.model },
       plane: { offset: o.plane.offset, pitchDeg: o.plane.pitchDeg, rollDeg: o.plane.rollDeg,
         offsetAt: corners.map((c) => ({ x: c[0], y: c[1], offset: this.planeOffsetAt(c[0], c[1]) })) },
       scanner: { revHz: o.scanner.revHz, pointsPerRev: this.N, stepDeg: this.step / 100, gridPhase: this._phase0 },
@@ -1332,4 +1427,4 @@ class Simulator {
   }
 }
 
-module.exports = { Simulator, DEFAULTS, BEAMS, MODELS, makeRandom };
+module.exports = { Simulator, DEFAULTS, WORLDS, BEAMS, MODELS, makeRandom };

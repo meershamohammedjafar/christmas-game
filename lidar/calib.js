@@ -10,9 +10,13 @@
 //               a non-similarity map is a wall that does not show the stage with square pixels
 //               (a plane tilted by 2 degrees stretches one axis by 0.06%, far below the noise).
 // A projective map (homography) is never physically needed and extrapolates worse, so there
-// is none. Targets a person can reach cover only the lower band of a 4 m wall; there the
-// similarity, held by a 9 m baseline, extrapolates well and the affine does not. Affine is
-// therefore chosen only when the targets span both axes and it wins leave-one-out clearly.
+// is none. A similarity is held by the long horizontal baseline and extrapolates well to the
+// parts of the wall without targets; an affine fit does not. Affine is therefore chosen only
+// when the targets span both axes and it wins leave-one-out clearly.
+//
+// The wall is 5 m x 2 m by default (2000 x 800 px, 400 px per metre) with its bottom edge
+// 0.4 m above the stage floor, and the sensor sits just under the bottom edge at the centre.
+// Width, height and the floor gap are options, so another wall only needs other numbers.
 
 const STAGE_W = 2000;
 const STAGE_H = 800;
@@ -138,12 +142,13 @@ const round = (v, digits) => {
 // x, y in sensor metres (where the probe was seen), u, v in stage pixels (the target shown).
 //
 // options: stageW, stageH    stage size in pixels (2000 x 800)
-//          wallWidth         the real width of the wall in metres, for the width check (10)
+//          wallWidth         the real width of the wall in metres, for the width check (5)
+//          wallHeight        its real height; null = what square pixels give (2 for 5 m width)
 //          allowAffine       false: never choose the affine model
 //          probe             'ball' or 'hand'; a hand is seen at a different place on the
 //                            upper and lower rows, which an affine fit would take for stretch
 function solve(points, options) {
-  const o = Object.assign({ stageW: STAGE_W, stageH: STAGE_H, wallWidth: 10, allowAffine: true, probe: 'ball' }, options);
+  const o = Object.assign({ stageW: STAGE_W, stageH: STAGE_H, wallWidth: 5, wallHeight: null, allowAffine: true, probe: 'ball' }, options);
   const pts = (points || []).filter((p) => p && [p.x, p.y, p.u, p.v].every(Number.isFinite));
   const n = pts.length;
   if (n < 2) return { ok: false, error: 'need-2-points', n };
@@ -273,11 +278,16 @@ function solve(points, options) {
   const widthM = o.stageW / shape.scaleU;
   const heightM = o.stageH / shape.scaleV;
   const sensorOut = outsideStage(chosen.matrix[2], chosen.matrix[5], o.stageW, o.stageH) / shape.scale;
+  // Where the sensor is, as the fit sees it: it must sit just outside the picture.
+  const sensorV = chosen.matrix[5], sensorU = chosen.matrix[2];
+  const side = sensorV > o.stageH ? 'bottom' : sensorV < 0 ? 'top' : sensorU < 0 ? 'left' : sensorU > o.stageW ? 'right' : 'inside';
   const sensor = {
-    u: round(chosen.matrix[2], 1),
-    v: round(chosen.matrix[5], 1),
-    fromLeftM: round(chosen.matrix[2] / shape.scaleU, 3),
-    aboveTopM: round(-chosen.matrix[5] / shape.scaleV, 3),
+    u: round(sensorU, 1),
+    v: round(sensorV, 1),
+    side,                                               // which edge of the picture it is beyond
+    fromLeftM: round(sensorU / shape.scaleU, 3),
+    aboveTopM: round(-sensorV / shape.scaleV, 3),
+    belowBottomM: round((sensorV - o.stageH) / shape.scaleV, 3),
     outsideM: round(sensorOut, 3),
     plausible: sensorOut > 0 && sensorOut <= 1.5,
   };
@@ -298,9 +308,16 @@ function solve(points, options) {
   add('width', widthOff <= 0.015 ? 'green' : widthOff <= 0.04 ? 'amber' : 'red',
     'Measured wall width ' + widthM.toFixed(2) + ' m (setting: ' + Number(o.wallWidth).toFixed(2) + ' m)' +
     (widthOff > 0.015 ? '. If the measured value is the real width enter it in the settings, otherwise check the display scaling.' : ''));
+  const where = side === 'bottom' ? sensor.belowBottomM.toFixed(2) + ' m below the bottom edge'
+    : side === 'top' ? sensor.aboveTopM.toFixed(2) + ' m above the top edge'
+      : side === 'inside' ? 'inside the picture' : sensor.outsideM.toFixed(2) + ' m beyond the ' + side + ' edge';
   add('sensor', sensor.plausible ? 'green' : 'red',
-    'Sensor ' + Math.abs(sensor.aboveTopM).toFixed(2) + ' m ' + (sensor.aboveTopM >= 0 ? 'above' : 'below') + ' the top edge, ' +
-    sensor.fromLeftM.toFixed(2) + ' m from the left' + (sensor.plausible ? '' : ': that cannot be right'));
+    'Sensor ' + where + ', ' + sensor.fromLeftM.toFixed(2) + ' m from the left' + (sensor.plausible ? '' : ': that cannot be right'));
+  // The picture must have the shape of the stage, or a similarity cannot fit it.
+  if (o.wallHeight > 0 && Math.abs((o.wallWidth / o.wallHeight) / (o.stageW / o.stageH) - 1) > 0.02) {
+    add('shape', 'amber', 'The wall settings (' + Number(o.wallWidth).toFixed(2) + ' m x ' + Number(o.wallHeight).toFixed(2) +
+      ' m) do not have the shape of the ' + o.stageW + ' x ' + o.stageH + ' stage: the picture is stretched, or a setting is wrong.');
+  }
   if (stretch && stretch.warn) {
     add('stretch', 'amber', 'Vertical stretch ' + ((stretch.value - 1) * 100).toFixed(1) +
       '%: the wall is not showing the stage with square pixels, or the probe was held differently on the two rows.');
@@ -350,36 +367,44 @@ function solve(points, options) {
 
 // Calibration targets in stage pixels, in the order they are shown. Far-apart targets come
 // first: after two of them a provisional fit tells where the next one should appear.
-//   'reach'  two rows a person can reach from the floor, across the full width
-//   'full'   the whole wall, for a probe on a pole or a ladder
-// options: wallWidth (m), wallBottom (height of the wall's bottom edge above the floor, m),
+//   'reach'  two rows a person can press the probe on while standing on the floor, across
+//            the full width
+//   'full'   the whole wall: rows near the top and bottom edges and one across the middle.
+//            On the 2 m wall the top row is 2.2 m above the stage floor: an arm's stretch,
+//            or the ball on a short stick.
+// No target is placed low at the centre, where a sensor under the bottom edge is so close
+// that the probe fills a large part of its view.
+// options: wallWidth (m), wallHeight (m; null = from the stage's shape),
+//          wallBottom (height of the wall's bottom edge above the floor, m),
 //          reachHeight (how high above the floor the technician can press the probe, m)
 function targets(preset, options) {
-  const o = Object.assign({ stageW: STAGE_W, stageH: STAGE_H, wallWidth: 10, wallBottom: 0, reachHeight: 1.8 }, options);
+  const o = Object.assign({ stageW: STAGE_W, stageH: STAGE_H, wallWidth: 5, wallHeight: null, wallBottom: 0.4, reachHeight: 1.8 }, options);
   const pxPerM = o.stageW / o.wallWidth;
-  const wallH = o.stageH / pxPerM;
+  const wallH = o.wallHeight > 0 ? o.wallHeight : o.stageH / pxPerM;
+  const pxPerMV = o.stageH / wallH;
   const inset = Math.min(0.4, o.wallWidth * 0.04);
+  const edge = Math.min(0.4, wallH * 0.1);              // rows stay this far inside the picture
   const cols = [inset, o.wallWidth * 0.347, o.wallWidth * 0.653, o.wallWidth - inset];
   let list;
   if (preset === 'full') {
-    const top = Math.min(0.4, wallH * 0.1), mid = wallH / 2, bottom = wallH - top;
+    const top = edge, mid = wallH / 2, bottom = wallH - edge;
     const midCol = o.wallWidth / 2;
     list = [[cols[0], bottom], [cols[3], bottom], [cols[3], top], [cols[0], top],
-      [cols[0], mid], [midCol, top], [midCol, bottom], [cols[3], mid]];
+      [midCol, top], [cols[0], mid], [cols[3], mid], [midCol, mid]];
   } else if (preset === 'reach') {
     // Heights above the wall's bottom edge. The upper row is as high as the technician can
     // press the probe; the lower row 0.4 m up (0.3 m when the reachable band is narrow, as on
     // a wall that starts a metre above the floor). The rows stay 0.5 m apart and on the wall.
     const reach = o.reachHeight - o.wallBottom;
     const lowerUp = Math.min(0.4, Math.max(0.3, reach - 0.5));
-    const upperUp = Math.min(wallH - Math.min(0.4, wallH * 0.1), Math.max(reach, lowerUp + 0.5));
+    const upperUp = Math.min(wallH - edge, Math.max(reach, lowerUp + 0.5));
     const lower = wallH - lowerUp, upper = wallH - upperUp;
     list = [[cols[0], lower], [cols[3], lower], [cols[3], upper], [cols[0], upper],
       [cols[1], upper], [cols[1], lower], [cols[2], lower], [cols[2], upper]];
   } else {
     return null;
   }
-  return list.map(([x, y], i) => ({ id: i, u: Math.round(x * pxPerM), v: Math.round(y * pxPerM) }));
+  return list.map(([x, y], i) => ({ id: i, u: Math.round(x * pxPerM), v: Math.round(y * pxPerMV) }));
 }
 
 module.exports = { STAGE_W, STAGE_H, apply, invert, describe, fitSimilarity, fitAffine, solve, targets };

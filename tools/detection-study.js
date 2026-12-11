@@ -35,8 +35,8 @@ const pavo = require('../lidar/pavo.js');
 const { Simulator, makeRandom } = require('../lidar/sim.js');
 const { Bridge } = require('../lidar/bridge.js');
 
-const WALL_W = 10;      // metres; the simulator's wall and the stage's 2000 x 800 px
-const WALL_H = 4;
+const WALL_W = 5;       // metres; the simulator's wall and the stage's 2000 x 800 px
+const WALL_H = 2;
 
 // Wall regions of the main table, as boxes [u0, u1, v0, v1] (fractions across and down).
 // The sensor hangs over the top centre, so "near" is a metre or two from it and the bottom
@@ -200,7 +200,7 @@ function wallError(sim, matrix) {
       const X = WALL_W * i / 20, Y = WALL_H * j / 8;
       const p = sim.wallToSensor(X, Y);
       const u = matrix[0] * p.x + matrix[1] * p.y + matrix[2], v = matrix[3] * p.x + matrix[4] * p.y + matrix[5];
-      errs.push(Math.hypot(u / 200 - X, v / 200 - Y) * 100);
+      errs.push(Math.hypot(u / 2000 * WALL_W - X, v / 800 * WALL_H - Y) * 100);
     }
   }
   errs.sort((a, b) => a - b);
@@ -340,7 +340,7 @@ function calibrationBall(diameter, offset) {
 // A sensor mounted the way a real one would be: about over the centre, not quite straight,
 // possibly the other way up, with whatever beam grid it woke up with.
 function looseSensor(rnd) {
-  return { x: WALL_W / 2 + rnd.between(-0.25, 0.25), above: rnd.between(0.18, 0.32), yawDeg: rnd.between(-2.5, 2.5), mirror: rnd() < 0.5 };
+  return { x: WALL_W / 2 + rnd.between(-0.15, 0.15), below: rnd.between(0.15, 0.20), yawDeg: rnd.between(-2.5, 2.5), mirror: rnd() < 0.5 };
 }
 
 // One cell: a fresh world, a calibration through the session, then the throws.
@@ -362,7 +362,7 @@ function throwCell(p) {
   const calBall = calibrationBall(p.diameter, p.offset);
   // What the technician enters: the ball in play and the plane offset measured on site.
   const settings = Object.assign(p.tell === false ? {} : { ballDiameter: p.diameter, planeOffset: p.offset },
-    { probeDiameter: calBall, wallBottom: 0.1 }, p.settings);
+    { probeDiameter: calBall }, p.settings);
   const stand = new Stand({ seed: p.seed, world, sensors, settings });
   try {
     const cal = stand.calibrate({ preset: p.preset || 'reach', diameter: calBall });
@@ -387,7 +387,7 @@ function throwCell(p) {
 function calibrationCell(p) {
   const rnd = makeRandom(p.seed * 7 + 3);
   const world = { crowd: 10, plane: { offset: p.offset === undefined ? 0.10 : p.offset, pitchDeg: p.pitchDeg || 0 }, scanner: { gridPhase: 'random' } };
-  const settings = { wallBottom: 0.1, probe: p.probe === 'hand' || p.probe === 'fist' ? 'hand' : 'ball' };
+  const settings = { probe: p.probe === 'hand' || p.probe === 'fist' ? 'hand' : 'ball' };
   if (p.probe !== 'hand' && p.probe !== 'fist') settings.probeDiameter = p.diameter || 0.15;
   const stand = new Stand({ seed: p.seed, world, sensors: [{ sensor: looseSensor(rnd) }], settings });
   try {
@@ -420,7 +420,7 @@ function quietCell(p) {
   if (p.scene === 'spikes') world.noise = { spikes: 2 };
   if (p.scene === 'shake' && p.shakeX) world.shake = { yawDeg: 0.05 * p.shakeX, tiltDeg: 0.02 * p.shakeX };
   const stand = new Stand({ seed: p.seed, world, sensors: [{ sensor: looseSensor(rnd) }],
-    settings: Object.assign({ ballDiameter: D, planeOffset: offset, probeDiameter: calibrationBall(D, offset), wallBottom: 0.1 }, p.settings) });
+    settings: Object.assign({ ballDiameter: D, planeOffset: offset, probeDiameter: calibrationBall(D, offset) }, p.settings) });
   try {
     const cal = stand.calibrate({ diameter: calibrationBall(D, offset) });
     if (!cal.ok) return { failed: 'calibration: ' + cal.error };

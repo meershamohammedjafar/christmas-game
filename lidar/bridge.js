@@ -59,8 +59,9 @@ const SETTINGS = {
   absorbAfter: [20, 0, 3600],
   maxHitsPerSecond: [8, 1, 100, 'int'],
   bounceGuard: [0, 0, 10],
-  wallWidth: [10, 1, 50],           // real width of the picture, metres
-  wallBottom: [0, 0, 3],            // bottom edge of the wall above the floor, metres
+  wallWidth: [5, 1, 50],            // real width of the picture, metres
+  wallHeight: [2, 0.5, 20],         // real height of the picture, metres
+  wallBottom: [0.4, 0, 3],          // bottom edge of the picture above the floor the technician stands on, metres
   reachHeight: [1.8, 0.8, 4],       // how high above the floor the technician can press the probe
   probe: ['ball', 'hand'],          // what is held on the calibration targets
   probeDiameter: [null, 0.03, 0.5, 'nullable'],   // null = the ball diameter
@@ -751,7 +752,7 @@ class Bridge extends EventEmitter {
         if (c) pts.push({ id: t.id, x: c.x, y: c.y, u: t.u, v: t.v });
       }
       if (pts.length > most) { most = pts.length; ses.primary = s.id; }
-      if (pts.length >= 2) ses.fits[s.id] = calib.solve(pts, { wallWidth: this.settings.wallWidth, probe: ses.probe.type });
+      if (pts.length >= 2) ses.fits[s.id] = calib.solve(pts, { wallWidth: this.settings.wallWidth, wallHeight: this.settings.wallHeight, probe: ses.probe.type });
     }
     // Residuals onto the targets, from the sensor with the most points.
     const fit = ses.primary && ses.fits[ses.primary];

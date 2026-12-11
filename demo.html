@@ -402,6 +402,7 @@ const now=()=>performance.now()/1000;
 
 /* ---------- storage + config ---------- */
 function store(k,v){try{if(v===undefined)return JSON.parse(localStorage.getItem(k)||'null');localStorage.setItem(k,JSON.stringify(v))}catch(e){return null}}
+const WALL_M=5; // real width of the LED wall in metres (the 2000 px of the stage); only used to show sizes in cm
 const DEF={dur:30,n:5,speed:1,size:1,tol:1.25,start:'operator',auto:0,prize:'A surprise gift',prizeAsset:'',small:true,prize2:'A small prize',prize2Asset:'',sound:true,opbtn:true};
 const ASSET_RE=/^[A-Za-z0-9_.-]{8,80}$/;
 function sanitize(c){
@@ -426,7 +427,7 @@ const FIELDS=[
   {k:'dur',label:'Game time',type:'range',min:15,max:60,step:5,fmt:v=>v+' s'},
   {k:'n',label:'Stars to hit',type:'range',min:3,max:7,step:1,fmt:v=>String(v)},
   {k:'speed',label:'Star movement',type:'range',min:.4,max:2,step:.1,fmt:v=>v<.75?'Gentle':v<1.35?'Normal':'Fast'},
-  {k:'size',label:'Star size',type:'range',min:.4,max:1.4,step:.05,fmt:v=>Math.round(v*100)+'% \u00b7 about '+Math.round(v*Math.min(86.4,516/cfg.n))+' cm wide'},
+  {k:'size',label:'Star size',type:'range',min:.4,max:1.4,step:.05,fmt:v=>Math.round(v*100)+'% \u00b7 about '+Math.round(2*v*Math.min(86.4,516/cfg.n)*WALL_M/20)+' cm wide'},
   {k:'tol',label:'Hit tolerance',type:'range',min:1,max:1.6,step:.05,fmt:v=>'+'+Math.round((v-1)*100)+'%'},
   {k:'start',label:'How a game starts',type:'select',opts:[['operator','Operator presses Start'],['throw','Player throws at the start star']]},
   {k:'auto',label:'After a game ends',type:'select',opts:[[0,'Wait for Next player'],[10,'Reset by itself after 10 s'],[20,'Reset by itself after 20 s'],[45,'Reset by itself after 45 s']]},
@@ -464,8 +465,18 @@ const bus={room:null,bc:null,h:{},seen:[],
 /* server mode: the venue's Node server relays messages (SSE in, POST out) and stores prize images */
 const SERVER=!!window.CSC_SERVER;
 function srvSend(t,d){try{fetch('api/send',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({t,d})}).catch(()=>{})}catch(e){}}
-if(SERVER){try{const es=new EventSource('api/events');es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m&&typeof m.t==='string')bus.fire(m.t,m.d)}catch(x){}};
+if(SERVER){try{const es=new EventSource('api/events');es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m&&typeof m.t==='string')bus.fire(m.t,m.src==='sensor'&&m.d?{...m.d,landed:true}:m.d)}catch(x){}}; // src 'sensor': the server's own ball sensor saw it
   es.onopen=()=>bus.fire('_open',{})}catch(e){}} // '_open' is local only: the stream is (re)connected, so it is safe to ask for or push a fresh status
+if(SERVER&&!isRemote){ // ball sensor (venue server only). The wall has no keyboard, so the server says when to show the set-up page.
+  // It is laid over the game in a frame, never opened by leaving this page: the window keeps its exact size and its
+  // full-screen state, so a spot calibrated on the set-up page is the same spot on the wall in the game.
+  let setup=null,sensor=false;
+  const size=()=>{try{fetch('api/lidar/cmd',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({cmd:'viewport',page:'game',w:innerWidth,h:innerHeight,dpr:window.devicePixelRatio||1})}).catch(()=>{})}catch(e){}};
+  bus.on('nav',d=>{const want=d.to==='calibrate';
+    if(want&&!setup){bus.fire('cmd',{c:'end'});setup=document.createElement('iframe');setup.src='calibrate';setup.title='Ball sensor set-up';setup.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;border:0;z-index:2147483000;background:#000';document.body.appendChild(setup)}
+    else if(!want&&setup){setup.remove();setup=null}});
+  // the server compares the size the game is drawn at with the size the wall was calibrated at, and warns the technician when they differ
+  bus.on('lidar',()=>{if(!sensor){sensor=true;size();addEventListener('resize',size)}});bus.on('_open',()=>{if(sensor)size()})}
 try{bus.bc=new BroadcastChannel('csc-demo');bus.bc.onmessage=e=>{const m=e.data;if(m&&typeof m.t==='string')bus.fire(m.t,m.d)}}catch(e){}
 let assets=null;const roomReady=[];
 const useCap=n=>{try{return window.claude&&window.claude.use?Promise.resolve(window.claude.use(n)).catch(()=>null):Promise.resolve(null)}catch(e){return Promise.resolve(null)}};
@@ -762,10 +773,10 @@ function firework(x,y,palName){
   for(let i=0;i<5;i++){const a=Math.random()*TAU,d=r*rnd(.6,3.4);add({k:'flare',x:x+Math.cos(a)*d,y:y+Math.sin(a)*d,s:r*rnd(.5,1.1),life:rnd(.3,.5),t:-rnd(.05,.6),rot:rnd(0,1)})}
   G.pulseT=now();A.boom()}
 function rocket(x1,y1,pal){add({k:'rocket',x0:x1+rnd(-70,70),y0:H*.86,x1,y1,x:x1,y:H*.86,life:rnd(.42,.58),pal})}
-function ballHit(x,y){const dx=x-W/2,dy=y-H*1.5,d=Math.hypot(dx,dy)||1;add({k:'ball',x,y,ux:dx/d,uy:dy/d,life:.8,r:Math.max(R*.26,12)})}
-function miss(x,y){
-  add({k:'ripple',x,y,r1:R*1.3,life:.55,w:R*.05,t:-BALL_T});add({k:'ripple',x,y,r1:R*.8,life:.45,w:R*.03,t:-BALL_T-.07});
-  for(let i=0;i<16;i++){const a=rnd(-Math.PI,0),sp=R*rnd(.8,2.6);add({k:'puff',x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,life:rnd(.6,1.1),s:R*rnd(.03,.07),t:-BALL_T})}}
+function ballHit(x,y,fly=BALL_T){const dx=x-W/2,dy=y-H*1.5,d=Math.hypot(dx,dy)||1;add({k:'ball',x,y,ux:dx/d,uy:dy/d,life:.8,r:Math.max(R*.26,12),t:BALL_T-fly})}
+function miss(x,y,fly=BALL_T){
+  add({k:'ripple',x,y,r1:R*1.3,life:.55,w:R*.05,t:-fly});add({k:'ripple',x,y,r1:R*.8,life:.45,w:R*.03,t:-fly-.07});
+  for(let i=0;i<16;i++){const a=rnd(-Math.PI,0),sp=R*rnd(.8,2.6);add({k:'puff',x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,life:rnd(.6,1.1),s:R*rnd(.03,.07),t:-fly})}}
 function dissolve(s){
   // an unhit star melts into snowflakes
   add({k:'glow',x:s.x,y:s.y,r0:R*.8,r1:R*2.6,life:.7,sp:SP.ice,a:.7});
@@ -931,20 +942,23 @@ function startGame(){
   later(3000,()=>{G.state='play';G.playT0=now();pushStatus(true)});
   later(3950,()=>{if(G.state==='play')show('none')});
   pushStatus(true)}
-function onImpact(x,y){
+// landed: the hit comes from the ball sensor, so the real ball is already on the wall. The drawn ball then
+// skips its fly-in and the star bursts at once; clicks, taps and remote test throws keep the fly-in.
+function onImpact(x,y,landed){
   if(!Number.isFinite(x)||!Number.isFinite(y))return;
-  A.unlock();ballHit(x,y);
+  const fly=landed?0:BALL_T;
+  A.unlock();ballHit(x,y,fly);
   if(G.state==='idle'){
-    if(G.attract){const a=G.attract;if(Math.hypot(x-a.x,y-a.y)<R*1.1*cfg.tol){G.attract=null;later(BALL_T*1000,()=>{burst(a.x,a.y,R*1.1,{rot:a.rot});shake(7,.26);flash(.16,.22);G.pulseT=now();A.hit(0)});later(600,startGame)}else{miss(x,y);later(BALL_T*1000,()=>A.miss())}return}
+    if(G.attract){const a=G.attract;if(Math.hypot(x-a.x,y-a.y)<R*1.1*cfg.tol){G.attract=null;later(fly*1000,()=>{burst(a.x,a.y,R*1.1,{rot:a.rot});shake(7,.26);flash(.16,.22);G.pulseT=now();A.hit(0)});later(600,startGame)}else{miss(x,y,fly);later(fly*1000,()=>A.miss())}return}
     // the decorative stars on the attract screen pop for fun, then drift back
     const t=now(),d=G.decor.find(d=>t>d.back&&Math.hypot(x-d.x,y-d.y)<R*d.sc*1.25);
-    if(d){d.back=t+2.6;later(BALL_T*1000,()=>{burst(d.x,d.y,R*d.sc,{rot:d.rot});shake(4,.2);G.pulseT=now();A.hit(Math.floor(rnd(0,5)))})}
+    if(d){d.back=t+2.6;later(fly*1000,()=>{burst(d.x,d.y,R*d.sc,{rot:d.rot});shake(4,.2);G.pulseT=now();A.hit(Math.floor(rnd(0,5)))})}
     return}
   if(G.state!=='play')return;
   let best=null,bd=1e9;for(const s of G.stars){if(!s.alive)continue;const d=Math.hypot(x-s.x,y-s.y);if(d<R*cfg.tol&&d<bd){bd=d;best=s}}
-  if(!best){miss(x,y);later(BALL_T*1000,()=>A.miss());return}
+  if(!best){miss(x,y,fly);later(fly*1000,()=>A.miss());return}
   const s=best,idx=G.score;s.alive=false;s.hitT=now();G.score++;
-  const last=G.score>=G.n;s.fin=last;s.idx=idx;s.burstAt=BALL_T+(last?.15:.08);G.slow=s.burstAt+.03;
+  const last=G.score>=G.n;s.fin=last;s.idx=idx;s.fly=fly;s.burstAt=fly+(landed?0:last?.15:.08);G.slow=s.burstAt+.03;
   add({k:'text',x:s.x,y:s.y-R*1.2,txt:'+1',s:R*.62,rise:R*1,life:1.25,t:-s.burstAt-.02});
   if(last){G.state='finish';pushStatus(true);later(2600,()=>{if(G.state==='finish')win()})} // failsafe: the win never depends on a particle surviving
   later((s.burstAt+.2)*1000,()=>{const el=slotsEl.children[idx];if(!el)return;const b=rectStage(el);
@@ -1012,7 +1026,7 @@ function tick(){
         add({k:'dust',x:s.x+rnd(-.75,.75)*R,y:s.y+rnd(-.75,.75)*R,vx:-s.vx*.3+rnd(-1,1)*R*.22,vy:-s.vy*.3+rnd(-1,1)*R*.22,g:R*.5,life:rnd(.6,1.4),s:R*(fl?rnd(.12,.3):rnd(.04,.1)),sd:rnd(0,50),sp:fl?SP.flare:SP.gold})}
       if(hotOn&&Math.random()<dt*9){const a=Math.random()*TAU,d=R*rnd(.5,1.5);add({k:'flare',x:s.x+Math.cos(a)*d,y:s.y+Math.sin(a)*d,s:R*rnd(.3,.7),life:rnd(.25,.45),rot:rnd(0,1)})}}
     if(!s.alive&&!s.burst&&s.hitT&&!s.sink){const e=t-s.hitT;
-      if(!s.landed&&e>=BALL_T){s.landed=true;G.stop0=t;G.stop1=s.hitT+s.burstAt;A.hit(s.idx,s.fin);add({k:'glow',x:s.x,y:s.y,r0:R*.6,r1:R*2.2,life:.22,sp:SP.white});shake(3,.1)}
+      if(!s.landed&&e>=s.fly){s.landed=true;G.stop0=t;G.stop1=s.hitT+s.burstAt;A.hit(s.idx,s.fin);add({k:'glow',x:s.x,y:s.y,r0:R*.6,r1:R*2.2,life:.22,sp:SP.white});shake(3,.1)}
       if(e>=s.burstAt){s.burst=true;burst(s.x,s.y,Math.max(R,60),{big:s.fin,rot:s.rot});shake(s.fin?10:7,s.fin?.42:.26);flash(s.fin?.18:.1,s.fin?.5:.22);G.pulseT=t}}}
   if(G.fountainUntil>t){const pal=PAL[G.fpal];for(let i=0;i<6;i++){const sd=i%2?1:-1;spark(G.fx0+sd*G.fw*rnd(.42,.52),G.fy0,sd*U*rnd(1.2,3.4),-U*rnd(4,8),{drag:.8,g:U*7,life:rnd(1,1.8),s:U*rnd(.025,.06),c:pal.c[i%pal.c.length],sp:pal.sp})}
     if(Math.random()<.25){const sd=Math.random()<.5?1:-1;add({k:'flare',x:G.fx0+sd*G.fw*rnd(.55,1.2),y:G.fy0-rnd(0,1)*U*3,s:U*rnd(.3,.7),life:.5,rot:rnd(0,1)})}}
@@ -1051,7 +1065,7 @@ function tick(){
   for(const s of G.stars){if(s.burst)continue;
     const ap=clamp((t-s.born)/.6,0,1);if(ap<=0)continue;const hot=hotOn&&s.alive;let sc=easeBack(ap)*(1+(hot?.07:.035)*Math.sin(t*(hot?7:2.2)+s.p1)),al=ap;
     if(s.sink){const k=clamp((t-s.sink)/.55,0,1);al*=1-k;sc*=1-.25*k;if(al<=0)continue}
-    if(!s.alive&&s.landed&&!s.sink){const k=clamp((t-s.hitT-BALL_T)/(s.burstAt-BALL_T),0,1);sc*=1+.3*easeOut(k);drawStar(bx,s,t,sc,1);bx.save();bx.translate(s.x,s.y);bx.rotate(s.rot);bx.scale(sc,sc);bx.globalAlpha=.35+.65*k;const S=R*2.7;bx.drawImage(starFill,-S/2,-S/2,S,S);bx.restore();continue}
+    if(!s.alive&&s.landed&&!s.sink){const k=clamp((t-s.hitT-s.fly)/(s.burstAt-s.fly),0,1);sc*=1+.3*easeOut(k);drawStar(bx,s,t,sc,1);bx.save();bx.translate(s.x,s.y);bx.rotate(s.rot);bx.scale(sc,sc);bx.globalAlpha=.35+.65*k;const S=R*2.7;bx.drawImage(starFill,-S/2,-S/2,S,S);bx.restore();continue}
     drawStar(bx,s,t,sc,al,hot)}
   if(G.attract){const a=G.attract;a.x=W/2;a.y=H*.7+Math.sin(t*1.3)*H*.012;a.rot=.08*Math.sin(t*.9);drawStar(bx,a,t,1.02*(1+.05*Math.sin(t*2.4)),1,true)}
   bx.globalAlpha=1;bx.globalCompositeOperation='source-over';bx.fillStyle='#fff';
@@ -1101,14 +1115,14 @@ function refreshThumb(){for(const [k,sfx] of PK){const th=$('#pThumb'+sfx),src=p
 const NOTE={'':['Shown when Santa opens the box.','Saved on the server, so the phone remote sees it too.','Saved with the artifact, so the phone remote sees it too.'],'2':['Shown when the small gift box opens.','Saved on the server, so the phone remote sees it too.','Saved with the artifact, so the phone remote sees it too.']};
 function panelAssetsNote(){for(const [,sfx] of PK)$('#pPrizeNote'+sfx).textContent=NOTE[sfx][0]+' '+(SERVER?NOTE[sfx][1]:assets?NOTE[sfx][2]:'Without edit access the image stays on this screen until reload.')}
 bus.on('cmd',d=>{const c=d.c;if(c==='start')startGame();else if(c==='next'||c==='end')toIdle();else if(c==='reveal')previewReveal(false);else if(c==='reveal2')previewReveal(true);
-  else if(c==='hit'&&typeof d.x==='number'&&typeof d.y==='number')onImpact(clamp(d.x,0,1)*W,clamp(d.y,0,1)*H)});
+  else if(c==='hit'&&typeof d.x==='number'&&typeof d.y==='number')onImpact(clamp(d.x,0,1)*W,clamp(d.y,0,1)*H,d.landed===true)});
 bus.on('cfg',d=>{if(d.patch&&typeof d.patch==='object'&&!Array.isArray(d.patch))applyCfg({...cfg,...d.patch},true)});
 bus.on('hello',()=>pushStatus(true));bus.on('_open',()=>pushStatus(true));
 roomReady.push(r=>{if(!r)return;r.presence({role:'screen'}).catch(()=>{});r.onPeers(ch=>{G.remotes=ch.peers.filter(p=>p.presence&&p.presence.role==='remote').length;
   $('#remoteDot').classList.toggle('on',G.remotes>0);$('#pRemote').textContent=G.remotes?`${G.remotes} remote connected.`:'No remote connected.'},()=>{});pushStatus(true)});
 onAssets=panelAssetsNote;
 window.cscDebug=()=>({G,R,W,H,SK,SOX,SOY,parts:parts.length});
-window.starHit=(nx,ny)=>onImpact(clamp(nx,0,1)*W,clamp(ny,0,1)*H); // hook for the LiDAR bridge later
+window.starHit=(nx,ny,landed)=>onImpact(clamp(nx,0,1)*W,clamp(ny,0,1)*H,landed===true); // hook for another sensor bridge; landed=true: the ball is already on the wall
 
 stage.addEventListener('pointerdown',e=>{if($('#panel').classList.contains('open')){togglePanel(false);return}const q=toStage(e.clientX,e.clientY);onImpact(q[0],q[1])});
 const togglePanel=o=>{$('#panel').classList.toggle('open',o);if(o){fillForm('p-',cfg);refreshStats();refreshThumb()}};
@@ -1168,6 +1182,13 @@ function runRemote(){
     r.presence({role:'remote'}).catch(()=>{});setConn('Looking for screen');
     r.onPeers(ch=>{const s=ch.peers.filter(p=>!p.isMe||!p.sameTab).filter(p=>p.presence&&p.presence.role==='screen').sort((a,b)=>b.updatedAt-a.updatedAt)[0];
       if(s){setConn('Screen connected','ok');if(s!==scr){scr=s;showStatus(s.presence)}}else{scr=null;setConn('No screen open','bad');$('#rState').textContent='Looking for the screen'}},()=>setConn('Connection lost','bad'))});
+  if(SERVER){ // ball sensor line under the game state; only the venue server sends 'lidar', and only when a sensor is switched on
+    const p=document.createElement('p');p.className='note';p.hidden=true;p.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px';p.innerHTML='<span class="pill" style="white-space:normal;border-radius:14px"></span><a href="sensor" style="color:var(--gold)">Sensor page</a>';$('#rSlots').after(p);
+    const pill=p.firstChild;let stale=0;
+    bus.on('lidar',d=>{if(!d.enabled)return;clearTimeout(stale);stale=setTimeout(()=>{pill.className='pill';pill.textContent='Ball sensor: no news'},5000);
+      const busy=d.capture||['calibrate','verify','test','quiet'].includes(d.mode),blocked=(d.obstructions||[]).some(o=>!o.absorbed),moved=d.wall&&d.wall.changed;
+      const [t,c]=d.noData?['offline','bad']:busy?['being set up','']:!d.calibrated?['not calibrated','bad']:moved?['the wall picture changed size','bad']:blocked?['blocked by an object on the wall','bad']:d.detecting?['working','ok']:['not ready','bad'];
+      p.hidden=false;pill.className='pill'+(c?' '+c:'');pill.textContent='Ball sensor: '+t})}
   bus.on('_open',()=>bus.emit('hello',{}));
   bus.emit('hello',{});
 }

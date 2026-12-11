@@ -3,6 +3,6 @@
   "version": "0.2.0",
   "private": true,
   "description": "Ball-throw star game for a 2000x800 LED wall with operator panel, phone remote and Santa prize reveal",
-  "scripts": { "start": "node server.js" },
+  "scripts": { "start": "node server.js", "test": "node --test" },
   "engines": { "node": ">=18" }
 }
